@@ -1,18 +1,18 @@
 """
 Author: Paul R. Charovkine <krypdoh@gmail.com>
 Program: NFL-TCKR.py
-Date: 2026.1012
+Date: 2026.11.28
 Copyright: 2026 Paul R. Charovkine
 
 Description:
 NFL ticker application that displays live football game data in a scrolling
-ticker bar — logos, colored names, scores, down & distance, last play, QB
-stats, ball-on, possession, and optional post-game leaders. Data via ESPN
-public site API. Integrates with Windows AppBar for docked desktop reservation
-(same model as MLB-TCKR).
+ticker bar — logos, colored names, records, scores, down & distance, last
+play, QB stats, ball-on, possession, standings, and optional post-game /
+league leaders. Data via ESPN public site API. Integrates with Windows AppBar
+for docked desktop reservation (same model as MLB-TCKR).
 """
 
-VERSION = "0.1.57"
+VERSION = "0.1.70"
 
 import ctypes
 from ctypes import wintypes
@@ -28,6 +28,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 from PyQt5 import QtWidgets, QtCore, QtGui
+try:
+    from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
+except ImportError:  # frozen build without QtMultimedia — Windows uses MCI
+    QMediaPlayer = None
+    QMediaContent = None
 
 # ---------------------------------------------------------------------------
 # Windows AppBar (desktop reservation) — mirrored from MLB-TCKR
@@ -135,12 +140,28 @@ LOGO_DIR = os.path.join(APP_DIR, "logos")
 IMAGES_DIR = os.path.join(APP_DIR, "images")
 FOOTBALL_ICON_PATH = os.path.join(IMAGES_DIR, "football-icon.jpg")
 NFL_COM_LOGO_PATH = os.path.join(LOGO_DIR, "nfl-com-logo.png")
+AUDIO_DIR = os.path.join(APP_DIR, "audio")
+TD_MUSIC_PATH = os.path.join(AUDIO_DIR, "All 2025 NFL Touchdown Songs.mp3")  # source mashup
+TD_CLIPS_DIR = os.path.join(AUDIO_DIR, "td")  # one MP3 per team (no seeking)
+TD_TIMESTAMPS_PATH = os.path.join(AUDIO_DIR, "timestamps.txt")
+TD_MUSIC_MS = 8000
+TD_MUSIC_FADE_MS = 1000
+TD_MUSIC_FULL_MS = TD_MUSIC_MS - TD_MUSIC_FADE_MS  # 7000 at full volume
+_TD_MCI_ALIAS = "nfltd"  # winmm MCI alias for the current team clip
 
 ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary"
 ESPN_LEADERS = "https://site.api.espn.com/apis/site/v3/sports/football/nfl/leaders"
+ESPN_STANDINGS = "https://site.api.espn.com/apis/v2/sports/football/nfl/standings"
+ESPN_GAMECAST = "https://www.espn.com/nfl/game/_/gameId/{game_id}"
 _SEASON_LEADERS_CACHE = {"data": None, "fetched_at": 0.0}
 _SEASON_LEADERS_TTL_SEC = 15 * 60
+_STANDINGS_CACHE = {"data": None, "fetched_at": 0.0}
+_STANDINGS_TTL_SEC = 20 * 60
+_STANDINGS_GROUP_AFC = 8
+_STANDINGS_GROUP_NFC = 7
+AUTO_HIDE_HIT_PX = 2
+AUTO_HIDE_HOVER_MS = 2000
 _LEADER_SHOW_OFF = "off"
 _LEADER_SHOW_LIVE = "during_live"
 _LEADER_SHOW_IDLE = "when_idle"
@@ -168,6 +189,24 @@ SCORE_ALERT_OUT_MS = 400
 TEST_ADVANCE_MS = 4500  # fake live slate clock / play tick (-test only)
 REQUEST_TIMEOUT = 20
 USER_AGENT = "NFL-TCKR/0.1 (+https://github.com/krypdoh/MLB-TCKR)"
+
+# Division maps (nicknames) — Team Colors UI + standings Follow filter
+AFC_DIVISIONS = [
+    ("AFC East", ["Bills", "Dolphins", "Patriots", "Jets"]),
+    ("AFC North", ["Ravens", "Bengals", "Browns", "Steelers"]),
+    ("AFC South", ["Texans", "Colts", "Jaguars", "Titans"]),
+    ("AFC West", ["Broncos", "Chiefs", "Raiders", "Chargers"]),
+]
+NFC_DIVISIONS = [
+    ("NFC East", ["Cowboys", "Giants", "Eagles", "Commanders"]),
+    ("NFC North", ["Bears", "Lions", "Packers", "Vikings"]),
+    ("NFC South", ["Falcons", "Panthers", "Saints", "Buccaneers"]),
+    ("NFC West", ["Cardinals", "Rams", "49ers", "Seahawks"]),
+]
+ALL_DIVISIONS = AFC_DIVISIONS + NFC_DIVISIONS
+_NICK_TO_DIVISION = {
+    nick: label for label, nicks in ALL_DIVISIONS for nick in nicks
+}
 
 # Console fetch diagnostics. Default ON; set NFL_TCKR_DEBUG=0 to silence.
 # Mirrors MLB-TCKR's MLB_TCKR_VERBOSE / MLB_TCKR_DEBUG env style.
@@ -398,7 +437,12 @@ def get_settings():
             "Seahawks": 1,
         },
         "docked": True,  # AppBar desktop reservation (False = floating always-on-top)
-        "follow_team": "",  # nickname; F centers that game and pauses
+        "follow_teams": [],  # nicknames; F cycles Follow games and pauses
+        "follow_alerts_only": True,  # scoring banners only for Follow teams
+        "follow_score_toasts": False,  # Windows tray toast when a Follow team scores
+        "play_td_music": False,  # play team's TD song clip on touchdowns
+        "standings_when_idle": True,  # division standings cards when no live games
+        "auto_hide_empty": True,  # roll up when no game cards; hover 2s restores
         "fullscreen_override_exes": [],  # EXE basenames that never hide the ticker
         "use_proxy": False,
         "proxy": "",
@@ -417,9 +461,69 @@ def get_settings():
         defaults["font"] = "Ozone"
     _normalize_display_settings(defaults)
     _normalize_leaders_settings(defaults)
+    _normalize_follow_settings(defaults)
     with _SETTINGS_LOCK:
         _SETTINGS_CACHE = defaults
         return _SETTINGS_CACHE
+
+
+def _normalize_follow_settings(settings):
+    """Migrate legacy follow_team string → follow_teams list; clamp toggles."""
+    teams = settings.get("follow_teams")
+    if not isinstance(teams, (list, tuple)):
+        teams = []
+    cleaned = []
+    seen = set()
+    for nick in teams:
+        n = str(nick or "").strip()
+        if not n or n in seen or n not in NFL_TEAM_COLORS:
+            continue
+        seen.add(n)
+        cleaned.append(n)
+    legacy = str(settings.get("follow_team") or "").strip()
+    if legacy and legacy in NFL_TEAM_COLORS and legacy not in seen:
+        cleaned.insert(0, legacy)
+    settings["follow_teams"] = cleaned
+    settings["follow_team"] = cleaned[0] if cleaned else ""
+    for key, default in (
+        ("follow_alerts_only", True),
+        ("follow_score_toasts", False),
+        ("standings_when_idle", True),
+        ("auto_hide_empty", True),
+    ):
+        settings[key] = bool(settings.get(key, default))
+    return settings
+
+
+def _follow_nicks(settings=None):
+    settings = settings or get_settings()
+    _normalize_follow_settings(settings)
+    return list(settings.get("follow_teams") or [])
+
+
+def _nick_matches(a, b):
+    return (a or "").strip().lower() == (b or "").strip().lower()
+
+
+def _game_team_nicks(game):
+    return (
+        get_team_nickname(game.get("away_name") or ""),
+        get_team_nickname(game.get("home_name") or ""),
+    )
+
+
+def _game_involves_follow(game, nicks):
+    if not nicks:
+        return False
+    want = {n.lower() for n in nicks}
+    for nick in _game_team_nicks(game):
+        if nick and nick.lower() in want:
+            return True
+    return False
+
+
+def _division_for_nick(nick):
+    return _NICK_TO_DIVISION.get((nick or "").strip(), "")
 
 
 def _normalize_display_settings(settings):
@@ -1660,6 +1764,52 @@ def _competition_spread(comp):
     return ""
 
 
+def _competition_total(comp):
+    """Pregame over/under text like 'O/U 48.5' from competition odds."""
+    odds = (comp or {}).get("odds") or []
+    if isinstance(odds, dict):
+        odds = [odds]
+    for entry in odds:
+        if not isinstance(entry, dict):
+            continue
+        ou = entry.get("overUnder")
+        if ou is None:
+            ou = entry.get("overUnderLine")
+        if ou is None:
+            continue
+        try:
+            val = float(ou)
+        except (TypeError, ValueError):
+            text = str(ou).strip()
+            if text:
+                return f"O/U {text}"
+            continue
+        return f"O/U {val:g}"
+    return ""
+
+
+def _pregame_odds_candidates(game):
+    """Spread and/or O/U strings for the rotating pregame odds line."""
+    spr = (game.get("spread") or "").strip()
+    tot = (game.get("total") or "").strip()
+    out = []
+    if spr:
+        out.append(spr)
+    if tot:
+        out.append(tot)
+    return out
+
+
+def _pregame_odds_label(game, rotate_index=0):
+    """Rotate spread ↔ O/U on the pregame center (same 5s index as kickoff/QB)."""
+    cands = _pregame_odds_candidates(game)
+    if not cands:
+        return ""
+    if len(cands) == 1:
+        return cands[0]
+    return cands[int(rotate_index) % 2]
+
+
 def _drive_summary_line(summary):
     """Short current-drive line: '12 plays, 75 yards'. Empty if incomplete."""
     drives = (summary or {}).get("drives") or {}
@@ -2536,6 +2686,31 @@ def _scoring_alert_team_label(play, team_label):
     return get_team_nickname(play.get("team_full") or "") or label
 
 
+def _is_touchdown_play(play):
+    """True when a scoring play is a touchdown (not FG / PAT / safety / 2pt)."""
+    raw = play.get("text") or ""
+    type_text = (play.get("type_text") or "").lower()
+    scoring = (play.get("scoring_name") or "").lower()
+    main = re.sub(r"\s*\([^)]*\)\s*$", "", raw).strip() or raw
+    if "field goal" in type_text or scoring in ("field-goal", "fieldgoal"):
+        return False
+    if "safety" in type_text or scoring == "safety":
+        return False
+    if "two-point" in type_text or "two point" in main.lower() or scoring in (
+        "two-point-conversion", "2pt",
+    ):
+        return False
+    if "extra point" in type_text or scoring in ("extra-point", "pat"):
+        return False
+    if scoring == "touchdown" or "touchdown" in type_text:
+        return True
+    if "pass" in type_text or "rush" in type_text:
+        return True
+    if re.search(r"\bpass from\b", main, re.I) or re.search(r"\bRush\b", main):
+        return True
+    return False
+
+
 def format_scoring_alert_headline(play, team_label):
     """Short all-caps hold line, e.g. 'GIANTS TOUCHDOWN!'."""
     nick = _scoring_alert_team_label(play, team_label).upper()
@@ -2554,16 +2729,94 @@ def format_scoring_alert_headline(play, team_label):
         return f"{nick} TWO-POINT!"
     if "extra point" in type_text or scoring in ("extra-point", "pat"):
         return f"{nick} EXTRA POINT!"
-    if (
-        scoring == "touchdown"
-        or "touchdown" in type_text
-        or "pass" in type_text
-        or "rush" in type_text
-        or re.search(r"\bpass from\b", main, re.I)
-        or re.search(r"\bRush\b", main)
-    ):
+    if _is_touchdown_play(play):
         return f"{nick} TOUCHDOWN!"
     return f"{nick} SCORE!"
+
+
+_TD_MUSIC_ORDER = None  # nicknames with a clip on disk (timestamps order preferred)
+_TD_MUSIC_PATHS = None  # nick.lower() -> absolute clip path
+
+
+def _load_td_music_clips():
+    """Map team nick → audio/td/{Nick}.mp3; order from timestamps.txt when present."""
+    global _TD_MUSIC_ORDER, _TD_MUSIC_PATHS
+    if _TD_MUSIC_PATHS is not None:
+        return _TD_MUSIC_PATHS
+    paths = {}
+    order = []
+    # Prefer timestamps.txt order (same nicknames used when the mashup was split).
+    if os.path.isfile(TD_TIMESTAMPS_PATH):
+        try:
+            with open(TD_TIMESTAMPS_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    m = re.match(r"^(\d+):(\d+)\s+(.+)$", line)
+                    if not m:
+                        continue
+                    full = m.group(3).strip()
+                    nick = get_team_nickname(full) or full.split()[-1]
+                    if nick and nick not in order:
+                        order.append(nick)
+        except Exception as e:
+            print(f"[NFL-TCKR] TD timestamps load failed: {e}")
+    # Resolve clips on disk (case-insensitive match on Windows).
+    if os.path.isdir(TD_CLIPS_DIR):
+        on_disk = {}
+        for name in os.listdir(TD_CLIPS_DIR):
+            if name.lower().endswith(".mp3"):
+                stem = name[:-4]
+                on_disk[stem.lower()] = os.path.join(TD_CLIPS_DIR, name)
+        for nick in order:
+            p = on_disk.get(nick.lower())
+            if p:
+                paths[nick.lower()] = p
+        # Any extra clips not listed in timestamps still playable / cycleable.
+        for stem_l, p in sorted(on_disk.items()):
+            if stem_l not in paths:
+                # Restore display casing from filename stem.
+                stem = os.path.splitext(os.path.basename(p))[0]
+                paths[stem_l] = p
+                order.append(stem)
+    if not paths:
+        print(f"[NFL-TCKR] TD clips missing under {TD_CLIPS_DIR}")
+    _TD_MUSIC_PATHS = paths
+    _TD_MUSIC_ORDER = [n for n in order if n.lower() in paths]
+    return paths
+
+
+def _td_music_team_order():
+    """Team nicknames with clips (for A test cycle)."""
+    _load_td_music_clips()
+    return list(_TD_MUSIC_ORDER or [])
+
+
+def _td_music_clip_path(nick):
+    paths = _load_td_music_clips()
+    return paths.get((nick or "").strip().lower())
+
+
+def _mci_send(cmd, quiet_errors=None):
+    """Windows MCI command. Returns (error_code, return_string).
+
+    quiet_errors: optional set of MCI error codes to suppress (e.g. 263 = not open).
+    """
+    if sys.platform != "win32":
+        return -1, ""
+    quiet_errors = quiet_errors or set()
+    buf = ctypes.create_unicode_buffer(512)
+    err = ctypes.windll.winmm.mciSendStringW(str(cmd), buf, 511, 0)
+    if err and err not in quiet_errors:
+        err_buf = ctypes.create_unicode_buffer(128)
+        try:
+            ctypes.windll.winmm.mciGetErrorStringW(err, err_buf, 127)
+            detail = err_buf.value
+        except Exception:
+            detail = ""
+        print(f"[NFL-TCKR] MCI err={err} {detail} :: {cmd[:100]}")
+    return err, buf.value
 
 
 def format_scoring_alert_message(play, team_label):
@@ -2643,14 +2896,15 @@ def _parse_event(event, summary=None):
         loc = t.get("location") or ""
         name = t.get("name") or t.get("shortDisplayName") or ""
         full = t.get("displayName") or f"{loc} {name}".strip()
-        records = c.get("records") or []
+        # Scoreboard uses "records"; summary header uses "record".
+        records = c.get("records") or c.get("record") or []
         rec = ""
         for r in records:
             if r.get("type") == "total" or r.get("name") == "overall":
-                rec = r.get("summary") or ""
+                rec = r.get("summary") or r.get("displayValue") or ""
                 break
         if not rec and records:
-            rec = records[0].get("summary") or ""
+            rec = records[0].get("summary") or records[0].get("displayValue") or ""
         return {
             "id": str(t.get("id") or c.get("id") or ""),
             "abbr": t.get("abbreviation") or "",
@@ -2668,11 +2922,23 @@ def _parse_event(event, summary=None):
     situation = board_situation
     if summary:
         header_comps = ((summary.get("header") or {}).get("competitions") or [])
-        if header_comps and header_comps[0].get("situation"):
-            situation = dict(header_comps[0].get("situation") or {})
-            for key in ("homeTimeouts", "awayTimeouts"):
-                if situation.get(key) is None and board_situation.get(key) is not None:
-                    situation[key] = board_situation.get(key)
+        if header_comps:
+            hcomp = header_comps[0]
+            if hcomp.get("situation"):
+                situation = dict(hcomp.get("situation") or {})
+                for key in ("homeTimeouts", "awayTimeouts"):
+                    if situation.get(key) is None and board_situation.get(key) is not None:
+                        situation[key] = board_situation.get(key)
+            # Summary header uses "record"; fill only when the board left it blank.
+            for hc in hcomp.get("competitors") or []:
+                bits = _team_bits(hc)
+                if not bits["record"]:
+                    continue
+                if hc.get("homeAway") == "home":
+                    if not h["record"]:
+                        h["record"] = bits["record"]
+                elif not a["record"]:
+                    a["record"] = bits["record"]
 
     sit = _situation_fields(situation, stype)
     if not sit["last_play"] and summary:
@@ -2691,21 +2957,28 @@ def _parse_event(event, summary=None):
         sit["is_fourth_down"] = False
         drive_summary = ""
 
-    # Kickoff time for scheduled
+    # Kickoff time for scheduled. Non-today games also get a weekday so the
+    # center can flip MON ↔ 8:15.
     start = comp.get("date") or event.get("date") or ""
     kickoff_local = ""
+    kickoff_clock = ""
+    kickoff_day = ""
     if start:
         try:
             # ESPN dates are ISO UTC
             dt = datetime.datetime.fromisoformat(start.replace("Z", "+00:00"))
             local = dt.astimezone()
             kickoff_local = local.strftime("%I:%M %p").lstrip("0")
+            kickoff_clock = local.strftime("%I:%M").lstrip("0")
+            if local.date() != datetime.datetime.now().astimezone().date():
+                kickoff_day = local.strftime("%a").upper()
         except Exception:
             kickoff_local = stype.get("shortDetail") or ""
 
-    # Pregame-only broadcast / spread (hidden once the game is live or final)
+    # Pregame-only broadcast / spread / total (hidden once live or final)
     broadcast = _competition_broadcast(comp) if state == "pre" else ""
     spread = _competition_spread(comp) if state == "pre" else ""
+    total = _competition_total(comp) if state == "pre" else ""
 
     # QB stats:
     #   live / final  → this game's boxscore passing (summary)
@@ -2789,7 +3062,10 @@ def _parse_event(event, summary=None):
         "home_timeouts": sit["home_timeouts"],
         "broadcast": broadcast,
         "spread": spread,
+        "total": total,
         "kickoff": kickoff_local,
+        "kickoff_clock": kickoff_clock,
+        "kickoff_day": kickoff_day,
         "start": start,
         "scoring_plays": scoring_plays,
     }
@@ -2828,7 +3104,10 @@ def _test_game(
     home_timeouts=None,
     broadcast="",
     spread="",
+    total="",
     kickoff="",
+    kickoff_clock="",
+    kickoff_day="",
     away_qbs=None,
     home_qbs=None,
     scoring_plays=None,
@@ -2866,7 +3145,12 @@ def _test_game(
         "home_timeouts": home_timeouts,
         "broadcast": broadcast,
         "spread": spread,
+        "total": total,
         "kickoff": kickoff,
+        "kickoff_clock": kickoff_clock or (
+            kickoff.split()[0] if kickoff else ""
+        ),
+        "kickoff_day": kickoff_day,
         "start": "",
         "scoring_plays": list(scoring_plays or []),
     }
@@ -2898,6 +3182,8 @@ def build_test_games():
         is_fourth_down=False,
         away_timeouts=2,
         home_timeouts=3,
+        away_record="5-1",
+        home_record="5-1",
     )
     # 2) Live 4th down under 2:00 (gold clock + gold down line)
     fd = _test_game(
@@ -2923,6 +3209,8 @@ def build_test_games():
         is_fourth_down=True,
         away_timeouts=1,
         home_timeouts=2,
+        away_record="4-2",
+        home_record="3-3",
     )
     # 3) Live midfield — last play + drive summary for both settings
     mid = _test_game(
@@ -2949,6 +3237,8 @@ def build_test_games():
         is_fourth_down=False,
         away_timeouts=3,
         home_timeouts=3,
+        away_record="4-2",
+        home_record="5-1",
     )
     # 4) Final Q1–Q4 linescores (center table, no total column)
     fin = _test_game(
@@ -2966,6 +3256,8 @@ def build_test_games():
         home_score="24",
         away_lines=["7", "10", "3", "8"],
         home_lines=["0", "7", "10", "7"],
+        away_record="5-2",
+        home_record="4-3",
     )
     # 5) Final with OT period in linescores
     ot = _test_game(
@@ -2983,13 +3275,15 @@ def build_test_games():
         home_score="24",
         away_lines=["3", "7", "7", "7", "3"],
         home_lines=["7", "3", "7", "7", "0"],
+        away_record="5-2",
+        home_record="4-3",
     )
-    # 6) Pregame — kickoff, records, network, spread
+    # 6) Pregame today — kickoff only (no day flip)
     pre = _test_game(
         game_id="test-pre",
         state="pre",
         status="Scheduled",
-        status_detail="Sun, 4:25 PM",
+        status_detail="4:25 PM",
         away_name="Miami Dolphins",
         home_name="New York Jets",
         away_id="test-mia",
@@ -2999,10 +3293,33 @@ def build_test_games():
         away_record="4-1",
         home_record="3-2",
         kickoff="4:25 PM",
+        kickoff_clock="4:25",
         broadcast="CBS",
         spread="NYJ -3.5",
+        total="O/U 44.5",
     )
-    return [rz, fd, mid, fin, ot, pre]
+    # 7) Pregame another day — center flips MON ↔ 8:15; odds flip spread ↔ O/U
+    pre_later = _test_game(
+        game_id="test-pre-mon",
+        state="pre",
+        status="Scheduled",
+        status_detail="Mon, 8:15 PM",
+        away_name="Philadelphia Eagles",
+        home_name="Dallas Cowboys",
+        away_id="test-phi",
+        home_id="test-dal",
+        away_abbr="PHI",
+        home_abbr="DAL",
+        away_record="6-2",
+        home_record="5-3",
+        kickoff="8:15 PM",
+        kickoff_clock="8:15",
+        kickoff_day="MON",
+        broadcast="ABC/ESPN",
+        spread="PHI -3.0",
+        total="O/U 47.5",
+    )
+    return [rz, fd, mid, fin, ot, pre, pre_later]
 
 
 _TEST_PLAY_LINES = (
@@ -3395,17 +3712,206 @@ def _build_league_leaders(settings, scoreboard_data):
     return result
 
 
+def _empty_standings():
+    return {"divisions": []}
+
+
+def _standings_stat(entry, *names):
+    stats = entry.get("stats") or []
+    by_name = {}
+    for s in stats:
+        if not isinstance(s, dict):
+            continue
+        key = (s.get("name") or s.get("abbreviation") or "").strip()
+        if key:
+            by_name[key] = s
+    for name in names:
+        s = by_name.get(name)
+        if not s:
+            continue
+        val = s.get("displayValue")
+        if val is None or val == "":
+            val = s.get("summary")
+        if val is None or val == "":
+            continue
+        return str(val)
+    return ""
+
+
+def _parse_standings_group(data, conference_hint=""):
+    """Parse one ESPN standings group response into division dicts."""
+    out = []
+    for child in data.get("children") or []:
+        label = (child.get("name") or child.get("abbreviation") or "").strip()
+        if not label and conference_hint:
+            label = conference_hint
+        entries = []
+        for entry in ((child.get("standings") or {}).get("entries") or []):
+            team = entry.get("team") or {}
+            abbr = (team.get("abbreviation") or "").strip()
+            full = (
+                team.get("displayName")
+                or team.get("shortDisplayName")
+                or team.get("name")
+                or abbr
+            )
+            wins = _standings_stat(entry, "wins")
+            losses = _standings_stat(entry, "losses")
+            ties = _standings_stat(entry, "ties")
+            if wins and losses:
+                record = f"{wins}-{losses}"
+                if ties and ties not in ("0", "0.0"):
+                    record = f"{record}-{ties}"
+            else:
+                record = _standings_stat(entry, "overall", "summary") or ""
+            streak = _standings_stat(entry, "streak")
+            entries.append(
+                {
+                    "abbr": abbr,
+                    "full": full,
+                    "nick": get_team_nickname(full) or abbr,
+                    "record": record,
+                    "streak": streak,
+                }
+            )
+        if entries:
+            out.append({"label": label, "entries": entries})
+    return out
+
+
+def _fetch_division_standings():
+    """AFC + NFC division standings (cached)."""
+    now = time.time()
+    cached = _STANDINGS_CACHE.get("data")
+    if (
+        cached is not None
+        and (now - float(_STANDINGS_CACHE.get("fetched_at") or 0))
+        < _STANDINGS_TTL_SEC
+    ):
+        return cached
+
+    divisions = []
+    for group in (_STANDINGS_GROUP_AFC, _STANDINGS_GROUP_NFC):
+        try:
+            data = _http_get(ESPN_STANDINGS, params={"group": group})
+            divisions.extend(_parse_standings_group(data))
+        except Exception as e:
+            print(f"[ESPN] standings group={group} failed: {e}")
+    result = {"divisions": divisions}
+    if divisions:
+        _STANDINGS_CACHE["data"] = result
+        _STANDINGS_CACHE["fetched_at"] = now
+    return result
+
+
+def _build_standings_cards(settings, standings_data, has_live):
+    """Division crawl cards when idle (no live) and setting enabled."""
+    if has_live or not settings.get("standings_when_idle", True):
+        return []
+    divisions = list((standings_data or {}).get("divisions") or [])
+    if not divisions:
+        return []
+    follow = _follow_nicks(settings)
+    if follow:
+        want = {_division_for_nick(n) for n in follow}
+        want.discard("")
+        if want:
+            divisions = [d for d in divisions if (d.get("label") or "") in want]
+    cards = []
+    for div in divisions:
+        label = (div.get("label") or "STANDINGS").upper()
+        sections = []
+        accent = ""
+        for i, row in enumerate(div.get("entries") or []):
+            abbr = row.get("abbr") or row.get("nick") or "?"
+            record = row.get("record") or ""
+            body = f"{abbr} {record}".strip() if record else abbr
+            streak = row.get("streak") or ""
+            if streak:
+                body = f"{body} {streak}"
+            sections.append((f"{i + 1}", body))
+            if not accent:
+                accent = row.get("full") or ""
+        if not sections:
+            continue
+        cards.append(
+            {
+                "title": label,
+                "sections": sections,
+                "accent_team_full": accent,
+                "fingerprint": tuple(
+                    (
+                        row.get("abbr"),
+                        row.get("record"),
+                        row.get("streak"),
+                    )
+                    for row in (div.get("entries") or [])
+                ),
+            }
+        )
+    return cards
+
+
+def _next_kickoff_game(games):
+    """Soonest pregame on the board (for empty-slate next-kickoff card)."""
+    pres = [g for g in (games or []) if g.get("state") == "pre" and g.get("start")]
+    if not pres:
+        pres = [g for g in (games or []) if g.get("state") == "pre"]
+    if not pres:
+        return None
+
+    def _key(g):
+        return g.get("start") or ""
+
+    return sorted(pres, key=_key)[0]
+
+
+def _next_kickoff_card(game, rotate_index=0):
+    """Thin crawl card: NEXT + day/time + matchup."""
+    if not game:
+        return None
+    when = _pregame_kickoff_label(game, rotate_index) or (game.get("kickoff") or "")
+    away = game.get("away_abbr") or get_team_nickname(game.get("away_name") or "")
+    home = game.get("home_abbr") or get_team_nickname(game.get("home_name") or "")
+    matchup = f"{away} @ {home}".strip(" @")
+    sections = []
+    if when:
+        sections.append(("NEXT", when))
+    if matchup:
+        sections.append(("", matchup))
+    if not sections:
+        return None
+    return {
+        "title": "NEXT KICKOFF",
+        "sections": sections,
+        "accent_team_full": game.get("home_name") or game.get("away_name") or "",
+        "fingerprint": (
+            game.get("game_id"),
+            when,
+            matchup,
+            game.get("kickoff_day"),
+            game.get("kickoff"),
+        ),
+        "game_id": game.get("game_id") or "",
+    }
+
+
 def fetch_nfl_games(settings=None):
     """Fetch scoreboard; enrich in-progress (and finals) with summary for QB/last play.
 
-    Returns (games, league_leaders).
+    Returns (games, league_leaders, standings, next_kickoff).
     """
     settings = settings or get_settings()
     data = _http_get(ESPN_SCOREBOARD)
     events = data.get("events") or []
+    standings = (
+        _fetch_division_standings()
+        if settings.get("standings_when_idle", True)
+        else _empty_standings()
+    )
     if not events:
         leaders = _build_league_leaders(settings, data if isinstance(data, dict) else {})
-        return [], leaders
+        return [], leaders, standings, None
 
     # Live games need a fresh summary every poll (QB line, last play).
     # Finals are fetched once and reused. Scheduled games stay on the scoreboard.
@@ -3459,10 +3965,11 @@ def fetch_nfl_games(settings=None):
 
     # Filter by settings
     leaders = _build_league_leaders(settings, data)
+    next_ko = _next_kickoff_game(games)
     live = [g for g in games if g["state"] == "in"]
     if settings.get("live_games_only") and live:
         _dbg(f"slate: live_only → {len(live)} game(s)")
-        return live, leaders
+        return live, leaders, standings, next_ko
     out = []
     for g in games:
         if g["state"] == "in":
@@ -3477,7 +3984,29 @@ def fetch_nfl_games(settings=None):
         f"in={sum(1 for g in out if g['state']=='in')} "
         f"post={sum(1 for g in out if g['state']=='post')})"
     )
-    return out, leaders
+    return out, leaders, standings, next_ko
+
+
+def _pregame_kickoff_candidates(game):
+    """Strings that may occupy the pregame kickoff slot (for stable width)."""
+    day = (game.get("kickoff_day") or "").strip()
+    clock = (game.get("kickoff_clock") or "").strip()
+    full = (game.get("kickoff") or "").strip()
+    if day and (clock or full):
+        return [day, clock or full]
+    if full:
+        return [full]
+    return []
+
+
+def _pregame_kickoff_label(game, rotate_index=0):
+    """Pregame center: kickoff time, or flip weekday ↔ clock when not today."""
+    cands = _pregame_kickoff_candidates(game)
+    if not cands:
+        return ""
+    if len(cands) == 1:
+        return cands[0]
+    return cands[int(rotate_index) % 2]
 
 
 # ---------------------------------------------------------------------------
@@ -3825,8 +4354,14 @@ def _game_visual_key(game, qb_rotate_index, settings):
         game.get("drive_summary"),
         game.get("status_detail"),
         game.get("kickoff"),
+        game.get("kickoff_day"),
+        _pregame_kickoff_label(game, qb_rotate_index)
+        if game.get("state") == "pre" else "",
         game.get("broadcast"),
         game.get("spread"),
+        game.get("total"),
+        _pregame_odds_label(game, qb_rotate_index)
+        if game.get("state") == "pre" else "",
         game.get("away_record"),
         game.get("home_record"),
         game.get("possession_id"),
@@ -3867,8 +4402,14 @@ def _game_base_key(game, qb_rotate_index, settings):
         tuple(game.get("home_lines") or ()),
         heading,
         game.get("kickoff"),
+        game.get("kickoff_day"),
+        _pregame_kickoff_label(game, qb_rotate_index)
+        if game.get("state") == "pre" else "",
         game.get("broadcast"),
         game.get("spread"),
+        game.get("total"),
+        _pregame_odds_label(game, qb_rotate_index)
+        if game.get("state") == "pre" else "",
         game.get("away_record"),
         game.get("home_record"),
         _score_is_wide(game.get("away_score")),
@@ -3938,8 +4479,23 @@ def _leaders_visual_key(card):
     )
 
 
-def _strip_card_jobs(games, qb_rotate_index, settings, league_leaders=None):
-    """Scroll order: games (+ post-game), then weekly/season league leaders."""
+def _standings_visual_key(card):
+    return (
+        "standings",
+        card.get("title"),
+        card.get("fingerprint"),
+    )
+
+
+def _strip_card_jobs(
+    games,
+    qb_rotate_index,
+    settings,
+    league_leaders=None,
+    standings=None,
+    next_kickoff=None,
+):
+    """Scroll order: games (+ post), leaders, idle standings, next-kickoff filler."""
     jobs = []
     want_post = bool(settings.get("include_postgame_stats", False))
     for g in games or []:
@@ -3970,6 +4526,15 @@ def _strip_card_jobs(games, qb_rotate_index, settings, league_leaders=None):
                 continue
             card = _leaders_card_payload(scope, cat, rows, week=week, season_year=year)
             jobs.append((_leaders_visual_key(card), "leaders", card, None))
+
+    for card in _build_standings_cards(settings, standings, has_live):
+        jobs.append((_standings_visual_key(card), "standings", card, None))
+
+    has_game = any(kind == "game" for _k, kind, _g, _s in jobs)
+    if not has_game and next_kickoff:
+        nk = _next_kickoff_card(next_kickoff, qb_rotate_index)
+        if nk:
+            jobs.append((_standings_visual_key(nk), "standings", nk, None))
     return jobs
 
 
@@ -4069,6 +4634,46 @@ def build_league_leaders_card(host, card):
     )
 
 
+def build_standings_card(host, card):
+    """One-line crawl: division standings or next-kickoff filler."""
+    title = card.get("title") or "STANDINGS"
+    bits = []
+    for section in card.get("sections") or []:
+        if not section or len(section) < 2:
+            continue
+        header, body = section[0], section[1]
+        bit = f"{header} {body}".strip() if header else (body or "").strip()
+        if bit:
+            bits.append(bit)
+    return _paint_crawl_card(
+        host,
+        [(title, "  ".join(bits))],
+        accent_team_full=card.get("accent_team_full") or "",
+    )
+
+
+def _host_settings(host):
+    """Settings for strip/layout, including session-only overrides on the ticker."""
+    if host is None:
+        return get_settings()
+    fn = getattr(host, "_effective_settings", None)
+    if callable(fn):
+        return fn()
+    return getattr(host, "settings", None) or get_settings()
+
+
+def _host_strip_jobs(host, games=None, qb_rotate_index=None):
+    """Build strip jobs using host-held standings / next-kickoff extras."""
+    return _strip_card_jobs(
+        games if games is not None else (getattr(host, "games", None) or []),
+        host.qb_rotate_index if qb_rotate_index is None else qb_rotate_index,
+        _host_settings(host),
+        league_leaders=getattr(host, "_league_leaders", None),
+        standings=getattr(host, "_standings", None),
+        next_kickoff=getattr(host, "_next_kickoff", None),
+    )
+
+
 def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     """Render one game to a QImage (logical coords, DPR-scaled).
 
@@ -4150,9 +4755,11 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
                 )
 
     state = game.get("state")
-    # Pregame records sit outside the names (away left of name, home right).
-    away_rec = (game.get("away_record") or "").strip() if state == "pre" else ""
-    home_rec = (game.get("home_record") or "").strip() if state == "pre" else ""
+    # Records sit outside the names (away left of name, home right) for every
+    # state. ESPN scoreboard updates W-L when a game goes final; visual keys
+    # include the record strings so cards rebuild after that change.
+    away_rec = (game.get("away_record") or "").strip()
+    home_rec = (game.get("home_record") or "").strip()
     away_rec_gap = tiny_m.horizontalAdvance(" ") if away_rec else 0
     home_rec_gap = tiny_m.horizontalAdvance(" ") if home_rec else 0
     away_rec_w = tiny_m.horizontalAdvance(away_rec) if away_rec else 0
@@ -4210,7 +4817,11 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     center_subs = []
     live_max_play_lines = 2
     if state == "pre":
-        center_main = game.get("kickoff") or status_detail or "vs"
+        center_main = (
+            _pregame_kickoff_label(game, qb_rotate_index)
+            or status_detail
+            or "vs"
+        )
         center_kind = "time"
         # Network / spread: clearly larger than small_font, under kickoff size.
         pre_sub_font = QtGui.QFont(host.time_font)
@@ -4222,11 +4833,11 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
         # Ideal row gap; shrink later if the stack will not fit the bar.
         center_gap = 5
         net = (game.get("broadcast") or "").strip()
-        spr = (game.get("spread") or "").strip()
+        odds = _pregame_odds_label(game, qb_rotate_index)
         if net:
             center_subs.append(net)
-        if spr:
-            center_subs.append(spr)
+        if odds:
+            center_subs.append(odds)
         if not center_subs:
             center_subs.append("vs")
     elif linescore:
@@ -4299,10 +4910,13 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
 
     if state == "pre":
         _center_fm = time_m if center_kind == "time" else vs_m
-        center_main_w = max(
-            _center_fm.horizontalAdvance(center_main) if center_main else 0,
-            40,
-        )
+        center_main_w = 40
+        for label in _pregame_kickoff_candidates(game) or (
+            [center_main] if center_main else []
+        ):
+            center_main_w = max(center_main_w, _center_fm.horizontalAdvance(label))
+        for label in _pregame_odds_candidates(game):
+            center_main_w = max(center_main_w, pre_sub_m.horizontalAdvance(label))
         for sub in center_subs:
             center_main_w = max(center_main_w, pre_sub_m.horizontalAdvance(sub))
         center_main_w = max(center_main_w, 48)
@@ -4427,7 +5041,7 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
         )
 
     x = pad
-    # Away name (right-justified in block); pregame record OUTSIDE left of name.
+    # Away name (right-justified in block); record OUTSIDE left of name.
     painter.setFont(host.main_font)
     _nx = x + away_block - away_name_total
     if paint_static and away_rec:
@@ -4734,7 +5348,280 @@ def stamp_live_card(base, host, game, qb_rotate_index=0):
 # ---------------------------------------------------------------------------
 # Settings dialog
 # ---------------------------------------------------------------------------
-class SettingsDialog(QtWidgets.QDialog):
+def _ticker_ui_font_family():
+    """Bundled Ozone (or resolved ticker face) for dialog chrome."""
+    try:
+        return load_ticker_font() or "Ozone"
+    except Exception:
+        return "Ozone"
+
+
+def _ticker_dialog_stylesheet():
+    """Dark LED-board QSS matching the ticker bar (Ozone, green phosphor)."""
+    fam = _ticker_ui_font_family().replace("\\", "\\\\").replace('"', '\\"')
+    return f"""
+    QDialog#TickerChromeDialog {{
+        background: transparent;
+        color: #c8f0c8;
+        font-family: "{fam}";
+        font-size: 13px;
+    }}
+    QDialog#TickerChromeDialog QWidget {{
+        font-family: "{fam}";
+        color: #c8f0c8;
+        background: transparent;
+    }}
+    QDialog#TickerChromeDialog QTabWidget::pane {{
+        border: 1px solid #1e3a1e;
+        background-color: rgba(8, 14, 8, 210);
+        top: -1px;
+    }}
+    QDialog#TickerChromeDialog QTabBar::tab {{
+        background-color: #0a120a;
+        color: #6a8a6a;
+        padding: 8px 16px;
+        border: 1px solid #1e3a1e;
+        margin-right: 2px;
+        min-width: 72px;
+    }}
+    QDialog#TickerChromeDialog QTabBar::tab:selected {{
+        background-color: #142414;
+        color: #b8ffb8;
+        border-bottom-color: #142414;
+    }}
+    QDialog#TickerChromeDialog QTabBar::tab:hover {{
+        color: #9ada9a;
+    }}
+    QDialog#TickerChromeDialog QLabel {{
+        color: #c8f0c8;
+        background: transparent;
+    }}
+    QDialog#TickerChromeDialog QGroupBox {{
+        color: #9aca9a;
+        border: 1px solid #1e3a1e;
+        border-radius: 0;
+        margin-top: 12px;
+        padding-top: 10px;
+        background-color: rgba(6, 12, 6, 160);
+    }}
+    QDialog#TickerChromeDialog QGroupBox::title {{
+        subcontrol-origin: margin;
+        left: 10px;
+        padding: 0 6px;
+        color: #b8ffb8;
+    }}
+    QDialog#TickerChromeDialog QLineEdit,
+    QDialog#TickerChromeDialog QSpinBox,
+    QDialog#TickerChromeDialog QComboBox,
+    QDialog#TickerChromeDialog QListWidget,
+    QDialog#TickerChromeDialog QTableWidget,
+    QDialog#TickerChromeDialog QTextEdit,
+    QDialog#TickerChromeDialog QPlainTextEdit {{
+        background-color: #0a120a;
+        color: #d0f5d0;
+        border: 1px solid #2a4a2a;
+        border-radius: 0;
+        padding: 3px 6px;
+        selection-background-color: #1a4a1a;
+        selection-color: #e8ffe8;
+    }}
+    QDialog#TickerChromeDialog QComboBox::drop-down {{
+        border: none;
+        width: 20px;
+    }}
+    QDialog#TickerChromeDialog QComboBox QAbstractItemView {{
+        background-color: #0a120a;
+        color: #d0f5d0;
+        border: 1px solid #2a4a2a;
+        selection-background-color: #1a4a1a;
+    }}
+    QDialog#TickerChromeDialog QCheckBox {{
+        color: #c8f0c8;
+        spacing: 8px;
+    }}
+    QDialog#TickerChromeDialog QCheckBox::indicator {{
+        width: 14px;
+        height: 14px;
+        border: 1px solid #3a6a3a;
+        background: #0a120a;
+    }}
+    QDialog#TickerChromeDialog QCheckBox::indicator:checked {{
+        background: #2a8a2a;
+        border-color: #6acf6a;
+    }}
+    QDialog#TickerChromeDialog QPushButton {{
+        background-color: #0e1a0e;
+        color: #b8ffb8;
+        border: 1px solid #3a6a3a;
+        border-radius: 0;
+        padding: 7px 16px;
+        min-height: 22px;
+    }}
+    QDialog#TickerChromeDialog QPushButton:hover {{
+        background-color: #152815;
+        border-color: #5aaa5a;
+        color: #e0ffe0;
+    }}
+    QDialog#TickerChromeDialog QPushButton:pressed {{
+        background-color: #0a180a;
+    }}
+    QDialog#TickerChromeDialog QPushButton:disabled {{
+        color: #4a6a4a;
+        border-color: #1e3a1e;
+    }}
+    QDialog#TickerChromeDialog QDialogButtonBox QPushButton {{
+        min-width: 88px;
+    }}
+    QDialog#TickerChromeDialog QHeaderView::section {{
+        background-color: #0a120a;
+        color: #9aca9a;
+        border: 1px solid #1e3a1e;
+        padding: 5px 8px;
+    }}
+    QDialog#TickerChromeDialog QTableWidget {{
+        gridline-color: #1e3a1e;
+        outline: none;
+    }}
+    QDialog#TickerChromeDialog QTableWidget::item {{
+        padding: 4px;
+    }}
+    QDialog#TickerChromeDialog QScrollArea {{
+        border: 1px solid #1e3a1e;
+        background-color: rgba(6, 12, 6, 180);
+    }}
+    QDialog#TickerChromeDialog QAbstractScrollArea {{
+        background-color: rgba(6, 12, 6, 180);
+        border: none;
+    }}
+    QDialog#TickerChromeDialog QAbstractScrollArea::viewport {{
+        background: transparent;
+    }}
+    QDialog#TickerChromeDialog QFormLayout > QLabel,
+    QDialog#TickerChromeDialog QListWidget::item {{
+        color: #c8f0c8;
+    }}
+    QDialog#TickerChromeDialog QListWidget::item:selected {{
+        background-color: #1a4a1a;
+    }}
+    QDialog#TickerChromeDialog QScrollBar:vertical {{
+        background: #050805;
+        width: 10px;
+        margin: 0;
+    }}
+    QDialog#TickerChromeDialog QScrollBar::handle:vertical {{
+        background: #2a4a2a;
+        min-height: 24px;
+    }}
+    QDialog#TickerChromeDialog QScrollBar::add-line:vertical,
+    QDialog#TickerChromeDialog QScrollBar::sub-line:vertical {{
+        height: 0;
+    }}
+    QDialog#TickerChromeDialog QScrollBar:horizontal {{
+        background: #050805;
+        height: 10px;
+    }}
+    QDialog#TickerChromeDialog QScrollBar::handle:horizontal {{
+        background: #2a4a2a;
+        min-width: 24px;
+    }}
+    QDialog#TickerChromeDialog QSlider::groove:horizontal {{
+        height: 6px;
+        background: #1a2a1a;
+        border: 1px solid #1e3a1e;
+    }}
+    QDialog#TickerChromeDialog QSlider::handle:horizontal {{
+        background: #6acf6a;
+        width: 12px;
+        margin: -5px 0;
+        border: 1px solid #8aef8a;
+    }}
+    QDialog#TickerChromeDialog QSlider::sub-page:horizontal {{
+        background: #1a4a1a;
+    }}
+    QDialog#TickerChromeDialog QToolTip {{
+        background-color: #0a120a;
+        color: #c8f0c8;
+        border: 1px solid #3a6a3a;
+    }}
+    """
+
+
+def _paint_ticker_led_backdrop(widget, painter):
+    """Same black + green scanlines as the ticker bar face."""
+    painter.fillRect(widget.rect(), QtGui.QColor(5, 8, 5, 252))
+    painter.setPen(QtGui.QColor(20, 40, 20, 90))
+    w = widget.width()
+    for y in range(0, widget.height(), 3):
+        painter.drawLine(0, y, w, y)
+
+
+def _apply_ticker_dialog_chrome(dialog):
+    """Stamp Settings / About with the ticker LED look."""
+    dialog.setObjectName("TickerChromeDialog")
+    dialog.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+    dialog.setStyleSheet(_ticker_dialog_stylesheet())
+
+
+class TickerChromeDialog(QtWidgets.QDialog):
+    """QDialog with the ticker LED scanline backdrop."""
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        _paint_ticker_led_backdrop(self, painter)
+        painter.end()
+        super().paintEvent(event)
+
+
+class AboutDialog(TickerChromeDialog):
+    """About box styled like the ticker face."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("About NFL-TCKR")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        _apply_ticker_dialog_chrome(self)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 16)
+        layout.setSpacing(10)
+
+        brand = QtWidgets.QLabel("NFL-TCKR")
+        bf = QtGui.QFont(_ticker_ui_font_family())
+        bf.setPixelSize(36)
+        bf.setBold(True)
+        brand.setFont(bf)
+        brand.setAlignment(QtCore.Qt.AlignCenter)
+        brand.setStyleSheet("color: #b8ffb8; background: transparent;")
+        layout.addWidget(brand)
+
+        ver = QtWidgets.QLabel(f"v{VERSION}")
+        vf = QtGui.QFont(_ticker_ui_font_family())
+        vf.setPixelSize(14)
+        ver.setFont(vf)
+        ver.setAlignment(QtCore.Qt.AlignCenter)
+        ver.setStyleSheet("color: #6a9a6a; background: transparent;")
+        layout.addWidget(ver)
+
+        body = QtWidgets.QLabel(
+            "Author: Paul R. Charovkine [krypdoh]<br>"
+            "Copyright: 2026 All Rights Reserved<br><br>"
+            'Website: <a href="https://github.com/krypdoh/NFL-TCKR" '
+            'style="color:#8adf8a;">github.com/krypdoh/NFL-TCKR</a>'
+        )
+        body.setTextFormat(QtCore.Qt.RichText)
+        body.setOpenExternalLinks(True)
+        body.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
+        body.setAlignment(QtCore.Qt.AlignCenter)
+        body.setStyleSheet("color: #c8f0c8; background: transparent;")
+        layout.addWidget(body)
+
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+
+
+class SettingsDialog(TickerChromeDialog):
     """Settings dialog with General, Shortcuts, Team Colors, and Network tabs."""
 
     def __init__(self, settings, parent=None):
@@ -4743,8 +5630,23 @@ class SettingsDialog(QtWidgets.QDialog):
         self.setMinimumSize(780, 520)
         self.settings = dict(settings)
         self.color_buttons = {}
+        _apply_ticker_dialog_chrome(self)
 
         root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(10)
+
+        header = QtWidgets.QLabel("NFL-TCKR  ·  SETTINGS")
+        header.setObjectName("TickerDialogHeader")
+        hf = QtGui.QFont(_ticker_ui_font_family())
+        hf.setPixelSize(22)
+        hf.setBold(True)
+        header.setFont(hf)
+        header.setStyleSheet(
+            "color: #b8ffb8; background: transparent; letter-spacing: 1px;"
+        )
+        root.addWidget(header)
+
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._create_general_tab(), "General")
@@ -4777,10 +5679,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.update_iv.setValue(int(settings.get("update_interval", 15)))
         layout.addRow("Update interval:", self.update_iv)
 
-        self.height = QtWidgets.QSpinBox()
-        self.height.setRange(48, 160)
-        self.height.setValue(int(settings.get("ticker_height", 72)))
-        layout.addRow("Ticker height:", self.height)
+        self.ticker_height_spin = QtWidgets.QSpinBox()
+        self.ticker_height_spin.setRange(48, 160)
+        self.ticker_height_spin.setValue(int(settings.get("ticker_height", 72)))
+        layout.addRow("Ticker height:", self.ticker_height_spin)
 
         self.docked = QtWidgets.QCheckBox("Docked (reserve desktop space)")
         self.docked.setChecked(settings.get("docked", True))
@@ -4835,18 +5737,72 @@ class SettingsDialog(QtWidgets.QDialog):
         self.display_mode.currentIndexChanged.connect(self._on_display_mode_changed)
         self._sync_display_checks_for_mode()
 
-        self.follow_team = QtWidgets.QComboBox()
-        self.follow_team.addItem("(none)", "")
+        follow_box = QtWidgets.QListWidget()
+        follow_box.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        follow_box.setMaximumHeight(140)
+        saved_follow = {
+            str(n).strip().lower()
+            for n in (settings.get("follow_teams") or [])
+            if str(n).strip()
+        }
         for nick in sorted(NFL_TEAM_COLORS):
-            self.follow_team.addItem(nick, nick)
-        saved_follow = settings.get("follow_team") or ""
-        follow_idx = self.follow_team.findData(saved_follow)
-        self.follow_team.setCurrentIndex(follow_idx if follow_idx >= 0 else 0)
-        self.follow_team.setToolTip(
-            "Press F while the ticker is focused to center this team's game and pause. "
-            "Press F or P to resume."
+            item = QtWidgets.QListWidgetItem(nick)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+            item.setCheckState(
+                QtCore.Qt.Checked if nick.lower() in saved_follow else QtCore.Qt.Unchecked
+            )
+            follow_box.addItem(item)
+        follow_box.setToolTip(
+            "Check one or more teams. F cycles Follow games and pauses; "
+            "F again advances, or P resumes."
         )
-        layout.addRow("Follow Team:", self.follow_team)
+        self.follow_teams_list = follow_box
+        layout.addRow("Follow Teams:", follow_box)
+
+        self.follow_alerts_only = QtWidgets.QCheckBox(
+            "Scoring alerts only for Follow teams"
+        )
+        self.follow_alerts_only.setChecked(bool(settings.get("follow_alerts_only", True)))
+        self.follow_alerts_only.setToolTip(
+            "When Follow teams are set, skip scoring banners for other teams"
+        )
+        layout.addRow(self.follow_alerts_only)
+
+        self.follow_score_toasts = QtWidgets.QCheckBox(
+            "Windows toast when a Follow team scores"
+        )
+        self.follow_score_toasts.setChecked(
+            bool(settings.get("follow_score_toasts", False))
+        )
+        layout.addRow(self.follow_score_toasts)
+
+        self.play_td_music = QtWidgets.QCheckBox("Play Team's TD Music")
+        self.play_td_music.setChecked(bool(settings.get("play_td_music", False)))
+        self.play_td_music.setToolTip(
+            "On a touchdown, play that team's clip from audio/td/ for 8 seconds "
+            "(fades out from 7s–8s). Uses the same Follow filter as scoring alerts."
+        )
+        layout.addRow(self.play_td_music)
+
+        self.standings_when_idle = QtWidgets.QCheckBox(
+            "Show division standings when no live games"
+        )
+        self.standings_when_idle.setChecked(
+            bool(settings.get("standings_when_idle", True))
+        )
+        self.standings_when_idle.setToolTip(
+            "Append AFC/NFC division cards (Follow divisions only when set)"
+        )
+        layout.addRow(self.standings_when_idle)
+
+        self.auto_hide_empty = QtWidgets.QCheckBox(
+            "Roll up when the slate has no games"
+        )
+        self.auto_hide_empty.setChecked(bool(settings.get("auto_hide_empty", True)))
+        self.auto_hide_empty.setToolTip(
+            "Hide to a 2px top strip; hover there for 2 seconds to restore"
+        )
+        layout.addRow(self.auto_hide_empty)
 
         # Background transparency: 0% = solid bar, 100% = fully see-through
         opacity = max(0, min(255, int(settings.get("background_opacity", 230))))
@@ -5054,7 +6010,7 @@ class SettingsDialog(QtWidgets.QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         note = QtWidgets.QLabel(
             "These keys work while the ticker is the active window. "
-            "Follow Team is chosen on the General tab."
+            "Follow Teams are chosen on the General tab."
         )
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -5064,7 +6020,13 @@ class SettingsDialog(QtWidgets.QDialog):
             ("Space", "Pause or resume"),
             ("T", "Start the scroll from the beginning"),
             ("R", "Replay the last scoring banner"),
-            ("F", "Center the Follow Team game and pause. F or P resumes."),
+            (
+                "F",
+                "Cycle Follow team games and pause. F advances; F/P resumes when done.",
+            ),
+            ("G", "Toggle post-game stats for this session (does not save settings)"),
+            ("H", "Hide / show the ticker (roll up). Hover top 2s or H again to restore"),
+            ("A", "Test TD music: play next team song (cycles through the roster)"),
             ("L", "Jump to Leaders on the ticker (no-op if Leaders are not showing)"),
             ("+", "Increase scroll speed"),
             ("−", "Decrease scroll speed"),
@@ -5110,19 +6072,6 @@ class SettingsDialog(QtWidgets.QDialog):
         custom_colors = self.settings.get("team_colors", {})
         self.color_buttons = {}
 
-        AFC_DIVISIONS = [
-            ("AFC East",  ["Bills", "Dolphins", "Patriots", "Jets"]),
-            ("AFC North", ["Ravens", "Bengals", "Browns", "Steelers"]),
-            ("AFC South", ["Texans", "Colts", "Jaguars", "Titans"]),
-            ("AFC West",  ["Broncos", "Chiefs", "Raiders", "Chargers"]),
-        ]
-        NFC_DIVISIONS = [
-            ("NFC East",  ["Cowboys", "Giants", "Eagles", "Commanders"]),
-            ("NFC North", ["Bears", "Lions", "Packers", "Vikings"]),
-            ("NFC South", ["Falcons", "Panthers", "Saints", "Buccaneers"]),
-            ("NFC West",  ["Cardinals", "Rams", "49ers", "Seahawks"]),
-        ]
-
         def make_color_row(team):
             palette = NFL_TEAM_COLORS.get(team, ["#FFFFFF", "#FFFFFF", "#FFFFFF"])
             stored = custom_colors.get(team)
@@ -5146,7 +6095,7 @@ class SettingsDialog(QtWidgets.QDialog):
             color_btn = QtWidgets.QPushButton()
             color_btn.setFixedSize(28, 22)
             color_btn.setStyleSheet(
-                f"background-color: {swatch_color}; border: 1px solid #4a5a7e;"
+                f"background-color: {swatch_color}; border: 1px solid #3a6a3a;"
             )
             color_btn.setEnabled(init_slot == 3)
             color_btn.clicked.connect(lambda checked, t=team: self.pick_team_color(t))
@@ -5221,7 +6170,7 @@ class SettingsDialog(QtWidgets.QDialog):
             widgets["color"] = hex_color
             widgets["input"].setText(hex_color)
             widgets["button"].setStyleSheet(
-                f"background-color: {hex_color}; border: 1px solid #4a5a7e;"
+                f"background-color: {hex_color}; border: 1px solid #3a6a3a;"
             )
 
     def update_team_color_preview(self, team, hex_color):
@@ -5232,7 +6181,7 @@ class SettingsDialog(QtWidgets.QDialog):
                 if widgets:
                     widgets["color"] = hex_color
                     widgets["button"].setStyleSheet(
-                        f"background-color: {hex_color}; border: 1px solid #4a5a7e;"
+                        f"background-color: {hex_color}; border: 1px solid #3a6a3a;"
                     )
             except Exception:
                 pass
@@ -5249,14 +6198,14 @@ class SettingsDialog(QtWidgets.QDialog):
             color = palette[index] if index < len(palette) else palette[0]
             widgets["color"] = color
             widgets["button"].setStyleSheet(
-                f"background-color: {color}; border: 1px solid #4a5a7e;"
+                f"background-color: {color}; border: 1px solid #3a6a3a;"
             )
         else:
             cur = widgets["input"].text()
             if cur.startswith("#") and len(cur) == 7:
                 widgets["color"] = cur
                 widgets["button"].setStyleSheet(
-                    f"background-color: {cur}; border: 1px solid #4a5a7e;"
+                    f"background-color: {cur}; border: 1px solid #3a6a3a;"
                 )
 
     def reset_team_colors(self):
@@ -5399,14 +6348,26 @@ class SettingsDialog(QtWidgets.QDialog):
         s = self.settings
         s["speed"] = self.speed.value()
         s["update_interval"] = self.update_iv.value()
-        s["ticker_height"] = self.height.value()
+        s["ticker_height"] = self.ticker_height_spin.value()
         s["font"] = self.font_combo.currentText().strip() or "Ozone"
         s["docked"] = self.docked.isChecked()
         s["display_mode"] = self.display_mode.currentData() or "single"
         s["monitor_indexes"] = self._selected_monitor_indexes()
         s["monitor_index"] = s["monitor_indexes"][0]
         _normalize_display_settings(s)
-        s["follow_team"] = self.follow_team.currentData() or ""
+        follow = []
+        for i in range(self.follow_teams_list.count()):
+            item = self.follow_teams_list.item(i)
+            if item.checkState() == QtCore.Qt.Checked:
+                follow.append(item.text())
+        s["follow_teams"] = follow
+        s["follow_team"] = follow[0] if follow else ""
+        s["follow_alerts_only"] = self.follow_alerts_only.isChecked()
+        s["follow_score_toasts"] = self.follow_score_toasts.isChecked()
+        s["play_td_music"] = self.play_td_music.isChecked()
+        s["standings_when_idle"] = self.standings_when_idle.isChecked()
+        s["auto_hide_empty"] = self.auto_hide_empty.isChecked()
+        _normalize_follow_settings(s)
         # Invert UI transparency % → stored alpha (0=clear, 255=opaque)
         s["background_opacity"] = int(
             round(255 * (100 - self.transparency.value()) / 100)
@@ -5489,13 +6450,31 @@ def _layout_tuple(settings, height, dpr):
         bool(s.get("season_leaders_passing", True)),
         bool(s.get("season_leaders_rushing", True)),
         bool(s.get("season_leaders_receiving", True)),
+        bool(s.get("standings_when_idle", True)),
+        tuple(s.get("follow_teams") or []),
         round(float(dpr), 3),
     )
 
 
-def _slate_fp(settings, games, qb_index, height, dpr, league_leaders=None):
+def _slate_fp(
+    settings,
+    games,
+    qb_index,
+    height,
+    dpr,
+    league_leaders=None,
+    standings=None,
+    next_kickoff=None,
+):
     layout = _layout_tuple(settings, height, dpr)
-    jobs = _strip_card_jobs(games, qb_index, settings, league_leaders=league_leaders)
+    jobs = _strip_card_jobs(
+        games,
+        qb_index,
+        settings,
+        league_leaders=league_leaders,
+        standings=standings,
+        next_kickoff=next_kickoff,
+    )
     if not jobs:
         return ("empty", layout)
     return (
@@ -5575,23 +6554,22 @@ def _render_strip(host, games):
         p.end()
         cards = [img]
     else:
-        for _key, kind, game, side in _strip_card_jobs(
-            games,
-            host.qb_rotate_index,
-            host.settings,
-            league_leaders=getattr(host, "_league_leaders", None),
-        ):
+        for _key, kind, game, side in _host_strip_jobs(host, games=games):
             try:
                 if kind == "post":
                     cards.append(build_postgame_stats_card(host, game, side))
-                elif kind == "leaders":
-                    cards.append(build_league_leaders_card(host, game))
+                elif kind in ("leaders", "standings"):
+                    cards.append(
+                        build_standings_card(host, game)
+                        if kind == "standings"
+                        else build_league_leaders_card(host, game)
+                    )
                 else:
                     cards.append(build_game_card(host, game, host.qb_rotate_index))
             except Exception as e:
                 label = (
                     game.get("title")
-                    if kind == "leaders"
+                    if kind in ("leaders", "standings")
                     else game.get("game_id")
                 )
                 print(f"[CARD] {label}: {e}")
@@ -5623,7 +6601,7 @@ class _FontHost:
     )
 
     def __init__(self, ticker):
-        self.settings = dict(ticker.settings)
+        self.settings = dict(_host_settings(ticker))
         self.ticker_height = int(ticker.ticker_height)
         self.dpr = float(ticker.dpr)
         self.qb_rotate_index = int(ticker.qb_rotate_index)
@@ -5734,16 +6712,20 @@ class TickerMirror(QtWidgets.QWidget):
         event.accept()
 
     def enterEvent(self, event):
-        if not self.owner._key_paused:
-            self.owner.paused = True
+        self.owner._on_bar_enter(self)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        self.owner.paused = self.owner._key_paused
+        self.owner._on_bar_leave(self)
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        self.owner._on_bar_click(self, event)
+        super().mousePressEvent(event)
 
     def keyPressEvent(self, event):
         self.owner.keyPressEvent(event)
+        event.accept()
 
     def nativeEvent(self, eventType, message):
         """Handle AppBar notifications on this mirror's HWND."""
@@ -5779,6 +6761,13 @@ class TickerMirror(QtWidgets.QWidget):
         painter = QtGui.QPainter(self)
         w, h = self.width(), self.height()
         owner = self.owner
+
+        # Rolled-up hit strip must stay fully invisible (no bg / content bleed).
+        if getattr(owner, "_rolled_up", False):
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QtCore.Qt.transparent)
+            painter.end()
+            return
 
         if owner._current_alert is not None:
             now = owner._elapsed.nsecsElapsed() / 1_000_000.0
@@ -5853,8 +6842,21 @@ class NFLTicker(QtWidgets.QWidget):
         self.settings = get_settings()
         _normalize_display_settings(self.settings)
         _normalize_leaders_settings(self.settings)
+        _normalize_follow_settings(self.settings)
         self.games = []
         self._league_leaders = _empty_league_leaders()
+        self._standings = _empty_standings()
+        self._next_kickoff = None
+        self._follow_cycle_index = 0
+        self._rolled_up = False
+        self._suppress_auto_hide = False
+        self._manual_hide = False  # H key roll-up; clears on H/hover restore
+        # None = use settings; True/False = session-only G toggle for post-game stats
+        self._session_show_postgame = None
+        self._full_ticker_height = int(self.settings.get("ticker_height", 64))
+        self._roll_hover_timer = QtCore.QTimer(self)
+        self._roll_hover_timer.setSingleShot(True)
+        self._roll_hover_timer.timeout.connect(self._on_roll_hover_elapsed)
         self.card_images = []
         self.scroll_offset = 0.0  # float for sub-pixel scroll (MLB pattern)
         self._intro_hold = not _cli_faststart
@@ -5863,6 +6865,7 @@ class NFLTicker(QtWidgets.QWidget):
         self._key_paused = False  # P / Space latch; hover does not clear it
         self._follow_hold = False  # F centered the follow-team game
         self._scroll_entry_teams = []
+        self._scroll_entry_meta = []
         self.qb_rotate_index = 0
         self._fetching = False
         self._worker_busy = False
@@ -5925,6 +6928,19 @@ class NFLTicker(QtWidgets.QWidget):
         self._alert_timer = QtCore.QTimer(self)
         self._alert_timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._alert_timer.timeout.connect(self._tick_alert)
+
+        # TD song clips: one file per team under audio/td/ (8s, fade 7–8s)
+        self._td_player = None
+        self._td_using_mci = False
+        self._td_mci_open = False
+        self._td_fade_timer = QtCore.QTimer(self)
+        self._td_fade_timer.setInterval(50)
+        self._td_fade_timer.timeout.connect(self._tick_td_music_fade)
+        self._td_fade_started = False
+        self._td_play_started_ms = 0.0
+        self._td_test_index = 0  # next team for A key TD music test
+        self._td_test_last_ms = 0.0  # debounce duplicate A key events
+        self._td_play_gen = 0
 
         self.setWindowFlags(
             QtCore.Qt.FramelessWindowHint
@@ -6064,8 +7080,10 @@ class NFLTicker(QtWidgets.QWidget):
         """Place primary + mirrors from display_mode / monitor_indexes."""
         _normalize_display_settings(self.settings)
         plan = resolve_display_plan(self.settings)
-        height = int(self.settings.get("ticker_height", 72))
-        self.ticker_height = height
+        self._full_ticker_height = int(self.settings.get("ticker_height", 72))
+        # Paint height stays full; window height may be the 2px roll-up hit strip.
+        self.ticker_height = self._full_ticker_height
+        win_h = self._visible_bar_height()
 
         # Tear down existing AppBars before moving windows.
         self.remove_appbar()
@@ -6088,15 +7106,17 @@ class NFLTicker(QtWidgets.QWidget):
         self.dpr = float(primary_screen.devicePixelRatio())
         self._span_origin_x = origins[0]
         geo = primary_screen.geometry()
-        self.setGeometry(geo.x(), geo.y(), geo.width(), height)
+        self.setGeometry(geo.x(), geo.y(), geo.width(), win_h)
 
         mode = self.settings.get("display_mode", "single")
         for i, (screen, idx, is_primary) in enumerate(plan):
             if is_primary:
                 continue
             mirror = TickerMirror(self, screen, span_origin_x=origins[i])
-            mirror.ticker_height = height
+            mirror.ticker_height = self.ticker_height
             mirror._fullscreen_override_exes = self._fullscreen_override_exes
+            mgeo = screen.geometry()
+            mirror.setGeometry(mgeo.x(), mgeo.y(), mgeo.width(), win_h)
             self._mirrors.append(mirror)
             if show_mirrors:
                 mirror.show()
@@ -6287,36 +7307,15 @@ class NFLTicker(QtWidgets.QWidget):
         menu.exec_(global_pos)
 
     def show_about(self):
-        dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("About NFL-TCKR")
-        dlg.setModal(True)
-        layout = QtWidgets.QVBoxLayout(dlg)
-        title = QtWidgets.QLabel(f"NFL-TCKR {VERSION}")
-        font = title.font()
-        font.setBold(True)
-        font.setPointSize(max(11, font.pointSize() + 2))
-        title.setFont(font)
-        body = QtWidgets.QLabel(
-            "Author: Paul R. Charovkine [krypdoh]<br>"
-            "Copyright: 2026 All Rights Reserved<br>"
-            'Website: <a href="https://github.com/krypdoh/NFL-TCKR">'
-            "github.com/krypdoh/NFL-TCKR</a>"
-        )
-        body.setTextFormat(QtCore.Qt.RichText)
-        body.setOpenExternalLinks(True)
-        body.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
-        layout.addWidget(title)
-        layout.addWidget(body)
-        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok)
-        buttons.accepted.connect(dlg.accept)
-        layout.addWidget(buttons)
-        dlg.exec_()
+        AboutDialog(self).exec_()
 
     def open_settings(self):
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec_() == QtWidgets.QDialog.Accepted:
             self.settings = dlg.apply()
             save_settings(self.settings)
+            # Settings checkbox wins over a prior G session toggle.
+            self._session_show_postgame = None
             apply_proxy_settings()
             self._fullscreen_override_exes = {
                 x.lower()
@@ -6355,6 +7354,37 @@ class NFLTicker(QtWidgets.QWidget):
         save_settings(self.settings)
         self._update_scroll_speed()
         print(f"[NFL-TCKR] speed {new_speed}")
+
+    def _effective_settings(self):
+        """Persisted settings plus session-only overrides (not written to disk)."""
+        s = dict(self.settings)
+        if getattr(self, "_session_show_postgame", None) is not None:
+            s["include_postgame_stats"] = bool(self._session_show_postgame)
+        return s
+
+    def _toggle_session_postgame(self):
+        """G: flip post-game stats for this run only; leave saved settings alone."""
+        current = bool(self._effective_settings().get("include_postgame_stats", False))
+        self._session_show_postgame = not current
+        print(
+            f"[NFL-TCKR] post-game stats "
+            f"{'on' if self._session_show_postgame else 'off'} (session)"
+        )
+        self._slate_fp = None
+        self._request_slate(False)
+
+    def _toggle_manual_hide(self):
+        """H: roll the bar up, or restore if already rolled up."""
+        if getattr(self, "_rolled_up", False):
+            self._manual_hide = False
+            self._suppress_auto_hide = True
+            self._set_rolled_up(False)
+            print("[NFL-TCKR] ticker shown (H)")
+            return
+        self._manual_hide = True
+        self._suppress_auto_hide = False
+        self._set_rolled_up(True)
+        print("[NFL-TCKR] ticker hidden (H)")
 
     def refresh_games(self):
         if _cli_test:
@@ -6400,9 +7430,11 @@ class NFLTicker(QtWidgets.QWidget):
                 "games": None,
             }
             try:
-                games, leaders = fetch_nfl_games(settings)
+                games, leaders, standings, next_ko = fetch_nfl_games(settings)
                 payload["games"] = games
                 payload["league_leaders"] = leaders
+                payload["standings"] = standings
+                payload["next_kickoff"] = next_ko
             except Exception as e:
                 payload["error"] = str(e)
             return payload
@@ -6431,6 +7463,8 @@ class NFLTicker(QtWidgets.QWidget):
             self._detect_scoring_alerts(games)
             self.games = games
             self._league_leaders = payload.get("league_leaders") or _empty_league_leaders()
+            self._standings = payload.get("standings") or _empty_standings()
+            self._next_kickoff = payload.get("next_kickoff")
             self._publish_strip()
             if payload.get("fetch"):
                 self._apply_poll_interval(games)
@@ -6441,7 +7475,8 @@ class NFLTicker(QtWidgets.QWidget):
 
     def _publish_strip(self):
         """Queue changed cards on the GUI thread — one paint per event-loop turn."""
-        layout = _layout_tuple(self.settings, self.ticker_height, self.dpr)
+        eff = self._effective_settings()
+        layout = _layout_tuple(eff, self.ticker_height, self.dpr)
         if layout != self._card_cache_layout:
             self._card_cache = {}
             self._card_base_cache = {}
@@ -6452,11 +7487,14 @@ class NFLTicker(QtWidgets.QWidget):
                 k: v for k, v in self._card_base_cache.items() if k[0] in live_ids
             }
         fp = _slate_fp(
-            self.settings, self.games, self.qb_rotate_index,
+            eff, self.games, self.qb_rotate_index,
             self.ticker_height, self.dpr,
             league_leaders=getattr(self, "_league_leaders", None),
+            standings=getattr(self, "_standings", None),
+            next_kickoff=getattr(self, "_next_kickoff", None),
         )
         if fp == self._slate_fp and self._scroll_entries:
+            self._maybe_auto_hide_empty()
             return
         if fp == self._build_fp:
             return
@@ -6464,16 +7502,12 @@ class NFLTicker(QtWidgets.QWidget):
         gen = self._build_gen
         self._build_fp = fp
         games = list(self.games or [])
-        jobs = _strip_card_jobs(
-            games,
-            self.qb_rotate_index,
-            self.settings,
-            league_leaders=getattr(self, "_league_leaders", None),
-        )
+        jobs = _host_strip_jobs(self, games=games)
         if not jobs:
             image, _period = _render_strip(self, [])
             cards = [image] if image is not None and not image.isNull() else []
             self._install_scroll_cards(cards, {}, fp, complete=True)
+            self._maybe_auto_hide_empty()
             return
         order = []
         misses = []
@@ -6519,6 +7553,8 @@ class NFLTicker(QtWidgets.QWidget):
                 img = build_postgame_stats_card(host, game, side)
             elif kind == "leaders":
                 img = build_league_leaders_card(host, game)
+            elif kind == "standings":
+                img = build_standings_card(host, game)
             elif (
                 game.get("state") in ("in", "post")
                 and not bool(self.settings.get("glow_all"))
@@ -6552,7 +7588,7 @@ class NFLTicker(QtWidgets.QWidget):
         except Exception as e:
             label = (
                 game.get("title")
-                if kind == "leaders"
+                if kind in ("leaders", "standings")
                 else game.get("game_id")
             )
             print(f"[CARD] {label}: {e}")
@@ -6667,13 +7703,17 @@ class NFLTicker(QtWidgets.QWidget):
             self._build_fp = None
         self._tag_scroll_entries()
         if complete and getattr(self, "_follow_hold", False):
-            nick = (self.settings.get("follow_team") or "").strip()
-            if nick:
+            nicks = _follow_nicks(self.settings)
+            idx = int(getattr(self, "_follow_cycle_index", 0) or 0)
+            if nicks:
+                nick = nicks[idx % len(nicks)]
                 self._center_team_card(nick)
         self.update()
+        if complete:
+            self._maybe_auto_hide_empty()
 
     def _job_team_nicks(self, kind, game, side):
-        if kind == "leaders":
+        if kind in ("leaders", "standings"):
             return ()
         if kind == "game":
             return (
@@ -6683,31 +7723,37 @@ class NFLTicker(QtWidgets.QWidget):
         full = game.get("away_name") if side == "away" else game.get("home_name")
         return (get_team_nickname(full or ""),)
 
+    def _job_game_id(self, kind, game, side):
+        if kind in ("game", "post"):
+            return str(game.get("game_id") or "")
+        if kind == "standings":
+            return str((game or {}).get("game_id") or "")
+        return ""
+
     def _tag_scroll_entries(self):
         """Pair each strip card with the team nicknames drawn on it.
 
         Entry 0 is the loop marker. Game cards carry both teams so Follow
         can center that game rather than a post-game stats line.
         """
-        jobs = list(
-            _strip_card_jobs(
-                self.games or [],
-                self.qb_rotate_index,
-                self.settings,
-                league_leaders=getattr(self, "_league_leaders", None),
-            )
-        )
+        jobs = list(_host_strip_jobs(self))
         tags = [()]
+        metas = [None]
         card_n = max(0, len(self._scroll_entries) - 1)
-        if card_n == len(jobs):
-            for _key, kind, game, side in jobs:
-                tags.append(self._job_team_nicks(kind, game, side))
-        else:
-            for _key, kind, game, side in jobs[:card_n]:
-                tags.append(self._job_team_nicks(kind, game, side))
+        use = jobs if card_n == len(jobs) else jobs[:card_n]
+        for _key, kind, game, side in use:
+            tags.append(self._job_team_nicks(kind, game, side))
+            metas.append(
+                {
+                    "kind": kind,
+                    "game_id": self._job_game_id(kind, game, side),
+                }
+            )
         while len(tags) < len(self._scroll_entries):
             tags.append(())
+            metas.append(None)
         self._scroll_entry_teams = tags[: len(self._scroll_entries)]
+        self._scroll_entry_meta = metas[: len(self._scroll_entries)]
 
     def _center_scroll_entry_at(self, idx):
         """Place scroll entry idx in the middle of the bar. True if applied."""
@@ -6757,12 +7803,7 @@ class NFLTicker(QtWidgets.QWidget):
 
     def _jump_to_leaders(self):
         """Center the first Leaders card. No-op when Leaders are not on the strip."""
-        jobs = _strip_card_jobs(
-            self.games or [],
-            self.qb_rotate_index,
-            self.settings,
-            league_leaders=getattr(self, "_league_leaders", None),
-        )
+        jobs = _host_strip_jobs(self)
         job_idx = None
         for i, (_key, kind, _card, _side) in enumerate(jobs):
             if kind == "leaders":
@@ -6774,18 +7815,35 @@ class NFLTicker(QtWidgets.QWidget):
         return self._center_scroll_entry_at(job_idx + 1)
 
     def _toggle_follow_team(self):
-        """Center the Follow Team game and pause, or resume if already held."""
+        """Cycle Follow team games and pause; advance on F; release when done."""
+        nicks = _follow_nicks(self.settings)
+        if not nicks:
+            return
         if getattr(self, "_follow_hold", False):
+            start = int(getattr(self, "_follow_cycle_index", 0) or 0)
+            # Advance only through other Follow teams; wrap-complete → resume.
+            for step in range(1, len(nicks)):
+                idx = (start + step) % len(nicks)
+                nick = nicks[idx]
+                if self._center_team_card(nick):
+                    self._follow_cycle_index = idx
+                    self.paused = True
+                    self._key_paused = True
+                    self._follow_hold = True
+                    return
             self.paused = False
             self._key_paused = False
             self._follow_hold = False
             return
-        nick = (self.settings.get("follow_team") or "").strip()
-        if not nick or not self._center_team_card(nick):
-            return
-        self.paused = True
-        self._key_paused = True
-        self._follow_hold = True
+        # First F from idle: start at index 0 (or first team found on strip).
+        for i, nick in enumerate(nicks):
+            if self._center_team_card(nick):
+                self._follow_cycle_index = i
+                self.paused = True
+                self._key_paused = True
+                self._follow_hold = True
+                return
+        print("[NFL-TCKR] Follow: no Follow team games on the ticker")
 
     def _prime_scroll_from_right(self):
         """Place the first card just off the right edge so the loop walks in."""
@@ -6832,6 +7890,10 @@ class NFLTicker(QtWidgets.QWidget):
 
     def _detect_scoring_alerts(self, games):
         """Queue MLB-style flashes for newly seen ESPN scoringPlays (deduped by id)."""
+        follow = _follow_nicks(self.settings)
+        follow_only = bool(self.settings.get("follow_alerts_only", True)) and bool(follow)
+        follow_set = {n.lower() for n in follow}
+        toast_on = bool(self.settings.get("follow_score_toasts", False)) and bool(follow)
         for g in games:
             gid = str(g.get("game_id") or "")
             if not gid:
@@ -6867,6 +7929,9 @@ class NFLTicker(QtWidgets.QWidget):
                 elif str(p.get("team_id")) == str(g.get("home_id")):
                     team_full = g.get("home_name") or team_full
                 nick = get_team_nickname(team_full) or p.get("team_abbr") or "TEAM"
+                is_follow = nick.lower() in follow_set
+                if follow_only and not is_follow:
+                    continue
                 headline = format_scoring_alert_headline(p, nick)
                 detail = format_scoring_alert_message(p, nick)
                 color = get_team_color(team_full, self.settings)
@@ -6879,8 +7944,181 @@ class NFLTicker(QtWidgets.QWidget):
                     "play_id": pid,
                 })
                 _dbg(f"SCORE FLASH queued: {headline} → {detail} ({key})")
+                if toast_on and is_follow:
+                    self._show_score_toast(headline, detail)
+                if (
+                    bool(self.settings.get("play_td_music", False))
+                    and _is_touchdown_play(p)
+                ):
+                    self._play_td_music(nick)
         if self._current_alert is None and self._alert_queue:
             self._start_next_alert()
+
+    def _ensure_td_player(self):
+        """Qt media player for per-team TD clips."""
+        if self._td_player is not None:
+            return self._td_player
+        if QMediaPlayer is None:
+            return None
+        player = QMediaPlayer(self)
+        player.error.connect(self._on_td_player_error)
+        self._td_player = player
+        _load_td_music_clips()
+        return player
+
+    def _on_td_player_error(self, *_args):
+        player = self._td_player
+        if player is None:
+            return
+        print(f"[NFL-TCKR] TD music error: {player.errorString()}")
+
+    def _play_td_music(self, nick):
+        """Play ~8s of that team's clip from audio/td/; fade from 7s–8s."""
+        path = _td_music_clip_path(nick)
+        if not path or not os.path.isfile(path):
+            print(f"[NFL-TCKR] no TD clip for {nick} under {TD_CLIPS_DIR}")
+            return
+        self._stop_td_music()
+        self._td_fade_started = False
+        self._td_play_gen = int(getattr(self, "_td_play_gen", 0) or 0) + 1
+        print(f"[NFL-TCKR] TD music: {nick} ← {os.path.basename(path)}")
+        if sys.platform == "win32" and self._play_td_music_mci(path):
+            return
+        self._play_td_music_qt(path)
+
+    def _td_music_is_playing(self):
+        """True while a TD clip is in its 8s window (incl. fade)."""
+        return bool(self._td_fade_timer.isActive()) or bool(
+            getattr(self, "_td_using_mci", False)
+        )
+
+    def _play_td_music_mci(self, path):
+        """Windows MCI: open this team's file; fade timer stops at 8s."""
+        path = os.path.normpath(path)
+        _mci_send(f"close {_TD_MCI_ALIAS} wait", quiet_errors={263})
+        self._td_mci_open = False
+        err, _ = _mci_send(
+            f'open "{path}" type mpegvideo alias {_TD_MCI_ALIAS} wait'
+        )
+        if err:
+            err, _ = _mci_send(f'open "{path}" alias {_TD_MCI_ALIAS} wait')
+        if err:
+            return False
+        _mci_send(f"set {_TD_MCI_ALIAS} time format milliseconds wait")
+        _mci_send(f"setaudio {_TD_MCI_ALIAS} volume to 1000")
+        # No hard ``to`` cutoff — fade timer owns the 7–8s ramp and stop.
+        err, _ = _mci_send(f"play {_TD_MCI_ALIAS}")
+        if err:
+            _mci_send(f"close {_TD_MCI_ALIAS} wait", quiet_errors={263})
+            return False
+        self._td_mci_open = True
+        self._td_using_mci = True
+        self._td_play_started_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
+        self._td_fade_timer.start()
+        return True
+
+    def _play_td_music_qt(self, path):
+        """Play a per-team clip from the start (no seek)."""
+        if QMediaPlayer is None or QMediaContent is None:
+            print("[NFL-TCKR] TD music: QtMultimedia not available")
+            return
+        player = self._ensure_td_player()
+        if player is None:
+            return
+        self._td_using_mci = False
+        try:
+            player.stop()
+        except Exception:
+            pass
+        player.setVolume(100)
+        player.setMedia(QMediaContent(QtCore.QUrl.fromLocalFile(path)))
+        player.play()
+        self._td_play_started_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
+        self._td_fade_timer.start()
+
+    def _cycle_td_music_test(self):
+        """A: play the next team's TD clip for the full 8s + fade (like a real TD)."""
+        now = self._elapsed.nsecsElapsed() / 1_000_000.0
+        last = float(getattr(self, "_td_test_last_ms", 0.0) or 0.0)
+        if last and (now - last) < 600.0:
+            print("[NFL-TCKR] TD music test: ignored duplicate A")
+            return
+        # Let the current clip finish (incl. fade) before advancing — same
+        # experience as a real TD; don't cut it short by mashing A.
+        if self._td_music_is_playing():
+            print("[NFL-TCKR] TD music test: wait for current 8s clip to finish")
+            return
+        self._td_test_last_ms = now
+        teams = _td_music_team_order()
+        if not teams:
+            print("[NFL-TCKR] TD music test: no clips in audio/td/")
+            return
+        idx = int(getattr(self, "_td_test_index", 0) or 0) % len(teams)
+        nick = teams[idx]
+        self._td_test_index = (idx + 1) % len(teams)
+        print(
+            f"[NFL-TCKR] TD music test {idx + 1}/{len(teams)}: {nick} "
+            f"(8s + fade) → next #{self._td_test_index + 1}"
+        )
+        self._play_td_music(nick)
+
+    def _tick_td_music_fade(self):
+        now = self._elapsed.nsecsElapsed() / 1_000_000.0
+        elapsed = now - float(self._td_play_started_ms or now)
+        if elapsed < TD_MUSIC_FULL_MS:
+            return
+        if elapsed >= TD_MUSIC_MS:
+            self._stop_td_music()
+            return
+        remain = max(0.0, TD_MUSIC_MS - elapsed)
+        frac = remain / float(TD_MUSIC_FADE_MS)
+        self._td_fade_started = True
+        if getattr(self, "_td_using_mci", False):
+            vol = int(round(1000.0 * frac))
+            _mci_send(f"setaudio {_TD_MCI_ALIAS} volume to {max(0, min(1000, vol))}")
+            return
+        player = self._td_player
+        if player is None:
+            self._td_fade_timer.stop()
+            return
+        player.setVolume(max(0, min(100, int(round(100.0 * frac)))))
+
+    def _stop_td_music(self, stop_only=False):
+        self._td_fade_timer.stop()
+        self._td_fade_started = False
+        if getattr(self, "_td_using_mci", False) or getattr(self, "_td_mci_open", False):
+            _mci_send(f"stop {_TD_MCI_ALIAS} wait", quiet_errors={263})
+            _mci_send(f"close {_TD_MCI_ALIAS} wait", quiet_errors={263})
+            self._td_using_mci = False
+            self._td_mci_open = False
+            if not stop_only:
+                _dbg("TD music stopped")
+            return
+        player = self._td_player
+        if player is None:
+            return
+        try:
+            player.stop()
+            player.setVolume(100)
+        except Exception:
+            pass
+        if not stop_only:
+            _dbg("TD music stopped")
+
+    def _show_score_toast(self, headline, detail):
+        """Optional Windows tray balloon when a Follow team scores."""
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return
+        try:
+            tray.showMessage(
+                str(headline or "NFL-TCKR"),
+                str(detail or ""),
+                QtWidgets.QSystemTrayIcon.Information,
+                5000,
+            )
+        except Exception as e:
+            print(f"[NFL-TCKR] toast failed: {e}")
 
     def _start_next_alert(self):
         if not self._alert_queue:
@@ -7025,7 +8263,7 @@ class NFLTicker(QtWidgets.QWidget):
 
     def _rotate_qb(self):
         self.qb_rotate_index += 1
-        if self.games:
+        if self.games or getattr(self, "_next_kickoff", None):
             self._request_slate(False)
 
     def _update_scroll_speed(self):
@@ -7088,9 +8326,11 @@ class NFLTicker(QtWidgets.QWidget):
 
     def _slate_fingerprint(self):
         return _slate_fp(
-            self.settings, self.games, self.qb_rotate_index,
+            self._effective_settings(), self.games, self.qb_rotate_index,
             self.ticker_height, self.dpr,
             league_leaders=getattr(self, "_league_leaders", None),
+            standings=getattr(self, "_standings", None),
+            next_kickoff=getattr(self, "_next_kickoff", None),
         )
 
     def _rebuild_cards(self):
@@ -7271,6 +8511,16 @@ class NFLTicker(QtWidgets.QWidget):
         painter = QtGui.QPainter(self)
         w, h = self.width(), self.height()
 
+        # Rolled-up hit strip must stay fully invisible (no bg / content bleed).
+        if getattr(self, "_rolled_up", False):
+            painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), QtCore.Qt.transparent)
+            painter.end()
+            if _NFL_SCROLL_DEBUG:
+                cost = (time.perf_counter() - _paint_t0) * 1000.0
+                self._scroll_dbg_note_paint(paint_dt, cost)
+            return
+
         # Scoring alert overlays the whole bar
         if self._current_alert is not None:
             now = self._elapsed.nsecsElapsed() / 1_000_000.0
@@ -7381,6 +8631,14 @@ class NFLTicker(QtWidgets.QWidget):
             self._toggle_follow_team()
         elif key == QtCore.Qt.Key_L:
             self._jump_to_leaders()
+        elif key == QtCore.Qt.Key_G:
+            self._toggle_session_postgame()
+        elif key == QtCore.Qt.Key_H:
+            self._toggle_manual_hide()
+        elif key == QtCore.Qt.Key_A:
+            self._cycle_td_music_test()
+            event.accept()
+            return
         elif key == QtCore.Qt.Key_Plus or (
             key == QtCore.Qt.Key_Equal
             and event.modifiers() & QtCore.Qt.ShiftModifier
@@ -7396,13 +8654,161 @@ class NFLTicker(QtWidgets.QWidget):
             super().keyPressEvent(event)
 
     def enterEvent(self, event):
-        if not self._key_paused:
-            self.paused = True
+        self._on_bar_enter(self)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        self.paused = self._key_paused
+        self._on_bar_leave(self)
         super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._on_bar_click(self, event)
+        super().mousePressEvent(event)
+
+    def _on_bar_enter(self, bar):
+        if getattr(self, "_rolled_up", False):
+            if not self._roll_hover_timer.isActive():
+                self._roll_hover_timer.start(AUTO_HIDE_HOVER_MS)
+            return
+        if not self._key_paused:
+            self.paused = True
+
+    def _on_bar_leave(self, bar):
+        if getattr(self, "_rolled_up", False):
+            self._roll_hover_timer.stop()
+            return
+        self.paused = self._key_paused
+
+    def _on_roll_hover_elapsed(self):
+        if not getattr(self, "_rolled_up", False):
+            return
+        # Still under the cursor?
+        bar = QtWidgets.QApplication.widgetAt(QtGui.QCursor.pos())
+        if bar is not self and bar not in (getattr(self, "_mirrors", None) or []):
+            return
+        self._manual_hide = False
+        self._suppress_auto_hide = True
+        self._set_rolled_up(False)
+        print("[NFL-TCKR] ticker shown (hover)")
+
+    def _has_game_cards(self):
+        return any(kind == "game" for _k, kind, _g, _s in _host_strip_jobs(self))
+
+    def _maybe_auto_hide_empty(self):
+        # Manual H hide wins until H or hover restores.
+        if getattr(self, "_manual_hide", False):
+            if not getattr(self, "_rolled_up", False):
+                self._set_rolled_up(True)
+            return
+        if not bool(self.settings.get("auto_hide_empty", True)):
+            self._suppress_auto_hide = False
+            if getattr(self, "_rolled_up", False):
+                self._set_rolled_up(False)
+            return
+        if self._has_game_cards():
+            self._suppress_auto_hide = False
+            if getattr(self, "_rolled_up", False):
+                self._set_rolled_up(False)
+            return
+        if getattr(self, "_suppress_auto_hide", False):
+            return
+        if not getattr(self, "_rolled_up", False):
+            self._set_rolled_up(True)
+
+    def _visible_bar_height(self):
+        if getattr(self, "_rolled_up", False):
+            return AUTO_HIDE_HIT_PX
+        return int(
+            getattr(self, "_full_ticker_height", None)
+            or self.settings.get("ticker_height", 64)
+        )
+
+    def _set_rolled_up(self, rolled):
+        rolled = bool(rolled)
+        if getattr(self, "_rolled_up", False) == rolled:
+            return
+        self._rolled_up = rolled
+        self._roll_hover_timer.stop()
+        if rolled:
+            self._full_ticker_height = int(self.settings.get("ticker_height", 64))
+            self.paused = True
+        else:
+            if not self._key_paused:
+                self.paused = False
+        # Keep paint height full; only the window chrome shrinks to the hit strip.
+        self.ticker_height = int(self._full_ticker_height)
+        win_h = self._visible_bar_height()
+        screen = getattr(self, "_screen", None) or QtWidgets.QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.geometry()
+            self.setGeometry(geo.x(), geo.y(), geo.width(), win_h)
+        for mirror in list(getattr(self, "_mirrors", []) or []):
+            try:
+                mirror.ticker_height = self.ticker_height
+                mscreen = getattr(mirror, "_screen", None)
+                if mscreen is not None:
+                    mgeo = mscreen.geometry()
+                    mirror.setGeometry(mgeo.x(), mgeo.y(), mgeo.width(), win_h)
+            except Exception:
+                pass
+        if self.settings.get("docked", True):
+            QtCore.QTimer.singleShot(0, self._sync_appbar_below_top_docks)
+            for mirror in list(getattr(self, "_mirrors", []) or []):
+                try:
+                    QtCore.QTimer.singleShot(0, mirror._sync_appbar_below_top_docks)
+                except Exception:
+                    pass
+        self.update()
+        self._repaint_mirrors(vsync=False)
+        print(f"[NFL-TCKR] bar {'rolled up' if rolled else 'restored'} ({win_h}px)")
+
+    def _scroll_entry_index_at(self, bar, local_x):
+        """Map a bar-local x to a scroll entry index, or None."""
+        entries = getattr(self, "_scroll_entries", None) or []
+        if not entries or self._strip_w <= 0:
+            return None
+        if hasattr(bar, "effective_scroll_offset"):
+            offset = float(bar.effective_scroll_offset())
+        else:
+            offset = float(self.scroll_offset)
+        period = float(self._strip_w)
+        gap = float(self._card_gap or 0)
+        pos = (float(local_x) + offset) % period
+        if pos < 0:
+            pos += period
+        x = 0.0
+        for i, (_img, w) in enumerate(entries):
+            if x <= pos < x + float(w):
+                return i
+            x += float(w) + gap
+        return None
+
+    def _on_bar_click(self, bar, event):
+        if event.button() != QtCore.Qt.LeftButton:
+            return
+        if getattr(self, "_rolled_up", False):
+            return
+        if self._current_alert is not None:
+            return
+        idx = self._scroll_entry_index_at(bar, event.x())
+        if idx is None:
+            return
+        metas = getattr(self, "_scroll_entry_meta", None) or []
+        if idx < 0 or idx >= len(metas):
+            return
+        meta = metas[idx] or {}
+        gid = str(meta.get("game_id") or "").strip()
+        kind = meta.get("kind")
+        if not gid or kind not in ("game", "post", "standings"):
+            return
+        if kind == "standings" and not gid:
+            return
+        url = ESPN_GAMECAST.format(game_id=gid)
+        ok = QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+        if not ok:
+            print(f"[NFL-TCKR] open gamecast failed: {url}")
+        else:
+            _dbg(f"opened gamecast {url}")
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -7433,6 +8839,10 @@ class NFLTicker(QtWidgets.QWidget):
         self.setup_appbar()
 
     def closeEvent(self, event):
+        try:
+            self._stop_td_music()
+        except Exception:
+            pass
         try:
             if hasattr(self, "_vblank_driver") and self._vblank_driver.isRunning():
                 self._vblank_driver.stop()
@@ -7634,7 +9044,7 @@ class NFLTicker(QtWidgets.QWidget):
 
         Uses whichever of the client, the window, and the requested bar
         height is tallest so the work area is not shorter than the pixels
-        on screen.
+        on screen. Rolled-up empty slate uses the 2px hit strip only.
         """
         user32 = ctypes.windll.user32
         client = wintypes.RECT()
@@ -7643,7 +9053,17 @@ class NFLTicker(QtWidgets.QWidget):
         user32.GetWindowRect(hwnd, ctypes.byref(window))
         client_h = int(client.bottom - client.top)
         window_h = int(window.bottom - window.top)
-        requested = max(1, math.ceil(float(self.ticker_height) * float(dpr or 1.0)))
+        # Mirrors borrow this method; roll-up state lives on the owner ticker.
+        host = getattr(self, "owner", self)
+        if getattr(host, "_rolled_up", False):
+            logical = float(AUTO_HIDE_HIT_PX)
+        else:
+            logical = float(
+                getattr(host, "_full_ticker_height", None)
+                or getattr(self, "ticker_height", 64)
+                or 64
+            )
+        requested = max(1, math.ceil(logical * float(dpr or 1.0)))
         return max(client_h, window_h, requested, 1)
 
     def _top_dock_inset_phys(self):

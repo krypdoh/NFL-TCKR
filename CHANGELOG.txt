@@ -1,6 +1,80 @@
 NFL-TCKR CHANGELOG
 ==================
 
+0.1.70 — 2026-11-28
+-------------------
+- TD music clips play for 8 seconds, fading out from 7s–8s.
+- A test plays the full 8s clip with 7–8s fade (same as a real TD); further A
+  presses wait until the current clip finishes. MCI no longer hard-cuts at 8s.
+
+0.1.69 — 2026-11-28
+-------------------
+- TD music uses one MP3 per team under audio/td/ (split from the mashup via
+  timestamps.txt). Playback starts at 0:00 of that file — no mid-file seek.
+  Press A to cycle clips. Mashup file kept as the re-split source.
+
+0.1.68 — 2026-11-28
+-------------------
+- A / TD music: debounce duplicate A presses; keep one MCI device open and
+  ``stop`` + ``play from … to …`` between teams (close/reopen was flaky);
+  ignore stale verify callbacks; fade end no longer closes the device.
+
+0.1.67 — 2026-11-28
+-------------------
+- TD music MCI uses ``play from … to …`` (seek-then-play was restarting at
+  0:00). Verifies position shortly after start and re-plays the range if needed.
+
+0.1.66 — 2026-11-28
+-------------------
+- TD music on Windows uses MCI open/seek/play so each team's start time is
+  honored (QMediaPlayer was stuck at 0:00 for successive A / TD clips).
+
+0.1.65 — 2026-11-28
+-------------------
+- TD music: seek within the loaded bed instead of re-setMedia (same file), so
+  A / successive TDs advance to the next team's start time instead of 0:00.
+
+0.1.64 — 2026-11-28
+-------------------
+- Shortcut A cycles test TD music through each team in timestamps.txt order
+  (Cardinals, Falcons, …), 5s clip with fade each press.
+
+0.1.63 — 2026-11-28
+-------------------
+- Settings → General: Play Team's TD Music. On a touchdown (same Follow filter
+  as scoring alerts), plays that team's clip from audio/ for 5 seconds with a
+  1-second fade-out. Uses audio/timestamps.txt start times.
+
+0.1.62 — 2026-11-28
+-------------------
+- Shortcut G toggles post-game stats for the current session only (does not
+  write settings).
+- Shortcut H hides the ticker (roll-up hit strip). Hover the top for 2s or
+  press H again to show it.
+
+0.1.61 — 2026-11-28
+-------------------
+- Follow Teams: multi-select on General; F cycles Follow games and pauses.
+  Scoring banners (and optional Windows toasts) can be limited to Follow teams.
+- Division standings crawl cards when no live games (Follow divisions only
+  when Follow is set; otherwise all eight).
+- Pregame odds line rotates spread ↔ O/U with the 5s timer.
+- Empty slate (no game cards) rolls the bar to a 2px top hit strip; hover 2s
+  restores. Next-kickoff card fills when nothing else is on the strip.
+- Click a game/post (or next-kickoff) card to open the ESPN gamecast.
+
+0.1.60 — 2026-11-28
+-------------------
+- Pregame kickoff center: if the game is not today, flip every few seconds
+  between the weekday (MON) and the time (8:15). Same-day games still show
+  the kickoff time only.
+
+0.1.59 — 2026-11-08
+-------------------
+- Team W-L records show beside names for pregame, live, and final cards (not
+  only scheduled). When a game goes final, ESPN's updated record is picked up
+  on the next poll and the card rebuilds.
+
 0.1.57 — 2026-11-08
 -------------------
 - Shortcut L jumps the scroll to the first Leaders card. Does nothing when

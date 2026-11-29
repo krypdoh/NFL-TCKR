@@ -1,0 +1,34 @@
+# Cut points for audio/All 2025 NFL Touchdown Songs.mp3
+# Re-split into audio/td/{Nick}.mp3 with: python audio/split_td_clips.py
+00:00 Arizona Cardinals
+00:23 Atlanta Falcons
+00:50 Baltimore Ravens
+01:05 Buffalo Bills
+01:31 Carolina Panthers
+02:04 Chicago Bears
+02:32 Cincinnati Bengals
+03:00 Cleveland Browns
+03:21 Dallas Cowboys
+03:47 Denver Broncos
+04:10 Detroit Lions
+04:37 Green Bay Packers
+05:04 Houston Texans
+05:26 Indianapolis Colts
+05:36 Jacksonville Jaguars
+05:57 Kansas City Chiefs
+06:24 Las Vegas Raiders
+06:45 Los Angeles Chargers
+07:07 Los Angeles Rams
+07:27 Miami Dolphins
+07:57 Minnesota Vikings
+08:19 New England Patriots
+08:46 New Orleans Saints
+09:16 New York Giants
+09:33 New York Jets
+10:01 Philadelphia Eagles
+10:22 Pittsburgh Steelers
+10:49 San Francisco 49ers
+11:12 Seattle Seahawks
+11:30 Tampa Bay Buccaneers
+11:56 Tennessee Titans
+12:16 Washington Commanders

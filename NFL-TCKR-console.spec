@@ -19,9 +19,10 @@ _pyqt5_datas = []
 _pyqt5_binaries = []
 _pyqt5_hidden = []
 
+# Keep QtMultimedia — TD music Qt fallback imports QMediaPlayer at startup.
 _QT_EXCLUDE = (
     "Qt3D", "QtWebEngine", "QtWebEngineCore", "QtWebEngineWidgets",
-    "QtMultimedia", "QtMultimediaWidgets",
+    "QtMultimediaWidgets",
     "QtQml", "QtQuick", "QtQuickWidgets",
     "QtSql", "QtTest", "QtBluetooth", "QtPositioning",
     "QtSensors", "QtSerialPort", "QtWebSockets",
@@ -86,6 +87,22 @@ for _folder in ("logos", "images"):
     else:
         print(f"[SPEC] WARNING: {_folder}/ not found")
 
+# TD music: per-team clips + timestamps (not the full mashup — unused at runtime).
+_audio_td = os.path.join(_spec_dir, "audio", "td")
+if os.path.isdir(_audio_td):
+    _mp3s = glob.glob(os.path.join(_audio_td, "*.mp3"))
+    for _mp3 in _mp3s:
+        _datas.append((os.path.abspath(_mp3), "audio/td"))
+    print(f"[SPEC] Bundling {len(_mp3s)} TD clip(s) from audio/td/")
+else:
+    print(f"[SPEC] WARNING: audio/td/ not found at {_audio_td}")
+_timestamps = os.path.join(_spec_dir, "audio", "timestamps.txt")
+if os.path.isfile(_timestamps):
+    _datas.append((os.path.abspath(_timestamps), "audio"))
+    print("[SPEC] Bundling audio/timestamps.txt")
+else:
+    print(f"[SPEC] WARNING: audio/timestamps.txt not found")
+
 try:
     import certifi
     _datas.append((certifi.where(), "certifi"))
@@ -99,6 +116,7 @@ a = Analysis(
     datas=_datas + _pyqt5_datas,
     hiddenimports=[
         "PyQt5.sip",
+        "PyQt5.QtMultimedia",
         "requests",
         "requests.adapters",
         "requests.auth",

@@ -2,11 +2,12 @@
 
 Professional NFL live-score ticker for Windows — sibling to MLB-TCKR.
 
-Displays a scrolling top-of-screen bar with team logos, colored names, scores,
-down & distance, last play, QB stats, ball-on field position, and a possession
-football icon.
+Displays a scrolling top-of-screen bar with team logos, colored names, W-L
+records, scores, down & distance, last play, QB stats, ball-on field position,
+and a possession football icon. Records stay beside the names for pregame,
+live, and final cards and refresh when ESPN updates them after a game ends.
 
-**Version:** 0.1.57  
+**Version:** 0.1.70  
 **Data:** ESPN public site API ([Public-ESPN-API](https://github.com/pseudo-r/Public-ESPN-API))
 
 ---
@@ -71,22 +72,34 @@ Console lines tagged `[SCROLL]`:
 | Pause / resume | **P** or **Space** (hover still pauses while the pointer is on the bar) |
 | Start scroll over | **T** |
 | Replay last scoring banner | **R** |
-| Center Follow Team | **F** (pauses; **F** or **P** resumes) |
+| Cycle Follow teams | **F** (centers next Follow game and pauses; **F** advances; **F**/**P** resumes) |
+| Toggle post-game stats | **G** (this session only; does not save settings) |
+| Hide / show ticker | **H** (roll up; hover top 2s or **H** again to restore) |
+| Test TD music | **A** (full 8s + fade like a real TD; next press after it ends) |
 | Jump to Leaders | **L** (no-op if Leaders are not showing) |
+| Open ESPN gamecast | Left-click a game (or next-kickoff) card |
 | Scroll speed | **+** faster, **−** slower |
 | Quit | Tray → Quit, or press **Q** |
 
 Settings are stored in `%APPDATA%\NFL-TCKR\NFL-TCKR.Settings.json`.
 
 - **General:** speed, refresh, height, docked AppBar, display placement + monitor
-  checkboxes, Follow Team, background/content transparency, glow options, name
-  display, filters, optional post-game PASS/RUSH/REC/SACKS/TACKLE leaders after
-  each final (with a chosen post-game stats font)
+  checkboxes, Follow Teams (multi-select), Follow-only scoring alerts, optional
+  Windows score toasts, Play Team's TD Music (8s clip, fade 7–8s from
+  `audio/td/`), standings when idle, auto-hide empty slate, background/content
+  transparency, glow options, name display, filters, optional post-game
+  PASS/RUSH/REC/SACKS/TACKLE leaders after each final (with a chosen post-game
+  stats font)
 - **Leaders:** weekly and season PASSING / RUSHING / RECEIVING league leaders
   (top 1–5 each). Show during live games, when no live games are running, or
   do not show — weekly and season are configured separately
 - **Shortcuts:** keys that work while the ticker is focused
 - **Team Colors:** per-team Primary / Secondary / Tertiary / Custom (names + scoring flash)
+
+When no live games, division standings cards append (Follow divisions if any
+Follow teams are set). Pregame cards flip kickoff day/time when not today and
+rotate spread ↔ O/U. With no game cards, the bar rolls up to a 2px top strip;
+hover there for 2 seconds to restore.
 
 ## Layout (live games)
 
@@ -108,5 +121,8 @@ Settings are stored in `%APPDATA%\NFL-TCKR\NFL-TCKR.Settings.json`.
 | `NFL-TCKR.py` | Entry point |
 | `logos/*.png` | Team logos |
 | `images/football-icon.jpg` | Possession indicator |
+| `audio/td/{Team}.mp3` | Per-team TD clips (played from 0:00) |
+| `audio/All 2025 NFL Touchdown Songs.mp3` | Source mashup (re-split with `audio/split_td_clips.py`) |
+| `audio/timestamps.txt` | Cut points for splitting the mashup |
 
 Fonts reuse the parent repo’s `fonts/Ozone-xRRO.ttf` when available.
