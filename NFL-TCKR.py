@@ -1,7 +1,7 @@
 """
 Author: Paul R. Charovkine <krypdoh@gmail.com>
 Program: NFL-TCKR.py
-Date: 2026.11.28
+Date: 2026.11.29
 Copyright: 2026 Paul R. Charovkine
 
 Description:
@@ -12,7 +12,7 @@ league leaders. Data via ESPN public site API. Integrates with Windows AppBar
 for docked desktop reservation (same model as MLB-TCKR).
 """
 
-VERSION = "0.1.70"
+VERSION = "0.1.72"
 
 import ctypes
 from ctypes import wintypes
@@ -92,8 +92,15 @@ class _VBlankDriver(QtCore.QThread):
             return
         if code == _GUI_WAKE_SCROLL:
             if getattr(t, "_vblank_scroll_pending", False):
+                # GUI still owes a tick. Dropping this wake is a skipped
+                # refresh; the ticker logs it as a hitch.
+                try:
+                    t._vblank_drops = int(getattr(t, "_vblank_drops", 0)) + 1
+                except Exception:
+                    pass
                 return
             t._vblank_scroll_pending = True
+            t._vblank_posted_mono = time.perf_counter()
         prio = (
             QtCore.Qt.HighEventPriority
             if code == _GUI_WAKE_SCROLL
@@ -204,6 +211,16 @@ NFC_DIVISIONS = [
     ("NFC West", ["Cardinals", "Rams", "49ers", "Seahawks"]),
 ]
 ALL_DIVISIONS = AFC_DIVISIONS + NFC_DIVISIONS
+
+
+def _all_team_nicks():
+    """All 32 nicknames in division order."""
+    nicks = []
+    for _label, teams in ALL_DIVISIONS:
+        nicks.extend(teams)
+    return nicks
+
+
 _NICK_TO_DIVISION = {
     nick: label for label, nicks in ALL_DIVISIONS for nick in nicks
 }
@@ -255,6 +272,24 @@ def _scroll_dbg(msg):
             f"[SCROLL] {msg}".encode("ascii", "replace").decode("ascii"),
             flush=True,
         )
+
+
+def _gui_timed(name, min_ms=3.0):
+    """Record how long a GUI-thread method ran, for the scroll hitch log."""
+
+    def deco(fn):
+        def wrap(self, *args, **kwargs):
+            t0 = time.perf_counter()
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                note = getattr(self, "_note_gui_work", None)
+                if note is not None:
+                    note(name, t0, min_ms=min_ms)
+
+        return wrap
+
+    return deco
 
 
 def _scroll_dbg_stats(vals):
@@ -440,7 +475,12 @@ def get_settings():
         "follow_teams": [],  # nicknames; F cycles Follow games and pauses
         "follow_alerts_only": True,  # scoring banners only for Follow teams
         "follow_score_toasts": False,  # Windows tray toast when a Follow team scores
+        "big_play_alerts": True,  # turnover / 4th down / 20+ banners for Follow teams
         "play_td_music": False,  # play team's TD song clip on touchdowns
+        "td_music_volume": 100,  # 0–100, MCI and Qt TD playback
+        "td_sound_files": {},  # nick → custom mp3/wav; missing uses audio/td/{Nick}.mp3
+        "dock_screen_name": "",  # QScreen.name() of the bar's monitor
+        "dock_screen_geometry": {},  # {x,y,width,height} if the name is gone
         "standings_when_idle": True,  # division standings cards when no live games
         "auto_hide_empty": True,  # roll up when no game cards; hover 2s restores
         "fullscreen_override_exes": [],  # EXE basenames that never hide the ticker
@@ -462,6 +502,7 @@ def get_settings():
     _normalize_display_settings(defaults)
     _normalize_leaders_settings(defaults)
     _normalize_follow_settings(defaults)
+    _normalize_sound_settings(defaults)
     with _SETTINGS_LOCK:
         _SETTINGS_CACHE = defaults
         return _SETTINGS_CACHE
@@ -488,11 +529,42 @@ def _normalize_follow_settings(settings):
     for key, default in (
         ("follow_alerts_only", True),
         ("follow_score_toasts", False),
+        ("big_play_alerts", True),
         ("standings_when_idle", True),
         ("auto_hide_empty", True),
     ):
         settings[key] = bool(settings.get(key, default))
     return settings
+
+
+def _normalize_sound_settings(settings):
+    """Clamp TD volume and keep custom clip paths for known team nicks."""
+    settings["play_td_music"] = bool(settings.get("play_td_music", False))
+    try:
+        volume = int(settings.get("td_music_volume", 100))
+    except (TypeError, ValueError):
+        volume = 100
+    settings["td_music_volume"] = max(0, min(100, volume))
+    raw = settings.get("td_sound_files")
+    cleaned = {}
+    if isinstance(raw, dict):
+        known = {nick.lower(): nick for nick in NFL_TEAM_COLORS}
+        for key, path in raw.items():
+            nick = known.get(str(key or "").strip().lower())
+            path = str(path or "").strip()
+            if nick and path:
+                cleaned[nick] = path
+    settings["td_sound_files"] = cleaned
+    return settings
+
+
+def _td_music_volume_pct(settings=None):
+    settings = settings or get_settings()
+    try:
+        volume = int(settings.get("td_music_volume", 100))
+    except (TypeError, ValueError):
+        volume = 100
+    return max(0, min(100, volume))
 
 
 def _follow_nicks(settings=None):
@@ -557,7 +629,69 @@ def _normalize_display_settings(settings):
         cleaned = [cleaned[0]]
     settings["monitor_indexes"] = cleaned
     settings["monitor_index"] = cleaned[0]
+    settings["dock_screen_name"] = str(settings.get("dock_screen_name") or "").strip()
+    geo = settings.get("dock_screen_geometry")
+    if isinstance(geo, (list, tuple)) and len(geo) >= 4:
+        geo = {"x": geo[0], "y": geo[1], "width": geo[2], "height": geo[3]}
+    cleaned_geo = {}
+    if isinstance(geo, dict):
+        try:
+            cleaned_geo = {
+                "x": int(geo.get("x")),
+                "y": int(geo.get("y")),
+                "width": int(geo.get("width")),
+                "height": int(geo.get("height")),
+            }
+        except (TypeError, ValueError):
+            cleaned_geo = {}
+    settings["dock_screen_geometry"] = cleaned_geo
     return settings
+
+
+def _dock_screen_was_saved(settings):
+    if str(settings.get("dock_screen_name") or "").strip():
+        return True
+    geo = settings.get("dock_screen_geometry") or {}
+    return isinstance(geo, dict) and all(
+        k in geo for k in ("x", "y", "width", "height")
+    )
+
+
+def _screen_geometry_dict(screen):
+    geo = screen.geometry()
+    return {
+        "x": int(geo.x()),
+        "y": int(geo.y()),
+        "width": int(geo.width()),
+        "height": int(geo.height()),
+    }
+
+
+def _screen_matches_saved_geometry(screen, settings):
+    geo = settings.get("dock_screen_geometry") or {}
+    if not isinstance(geo, dict) or not geo:
+        return False
+    try:
+        current = _screen_geometry_dict(screen)
+    except Exception:
+        return False
+    return all(int(current[k]) == int(geo[k]) for k in ("x", "y", "width", "height"))
+
+
+def _find_saved_dock_screen(settings):
+    """Match the saved QScreen name, then geometry. None if that monitor is gone."""
+    screens = list(QtWidgets.QApplication.screens() or [])
+    if not screens:
+        return None
+    name = str(settings.get("dock_screen_name") or "").strip().lower()
+    if name:
+        for screen in screens:
+            if (screen.name() or "").strip().lower() == name:
+                return screen
+    for screen in screens:
+        if _screen_matches_saved_geometry(screen, settings):
+            return screen
+    return None
 
 
 def _screen_label(screen, index):
@@ -595,11 +729,14 @@ def _normalize_leaders_settings(settings):
     return settings
 
 
-def resolve_display_plan(settings):
+def resolve_display_plan(settings, prefer_saved_screen=False):
     """Return ordered [(screen, index, is_primary_bar), ...] for placement.
 
     Screens are ordered left-to-right (then top-to-bottom) for span continuity.
     The first entry hosts the primary NFLTicker bar; the rest are mirrors.
+
+    prefer_saved_screen: single-display startup uses dock_screen_name (then
+    geometry) when that monitor is still connected, instead of a stale index.
     """
     settings = _normalize_display_settings(dict(settings))
     screens = list(QtWidgets.QApplication.screens() or [])
@@ -619,6 +756,15 @@ def resolve_display_plan(settings):
         picked = [(screens[0], 0)]
     if mode == "single":
         picked = [picked[0]]
+        if prefer_saved_screen:
+            saved = _find_saved_dock_screen(settings)
+            if saved is not None:
+                idx = 0
+                for i, screen in enumerate(screens):
+                    if screen is saved:
+                        idx = i
+                        break
+                picked = [(saved, idx)]
 
     picked.sort(key=lambda item: (item[0].geometry().x(), item[0].geometry().y(), item[1]))
     plan = []
@@ -1837,16 +1983,247 @@ def _drive_summary_line(summary):
     return f"{plays_n} plays, {yards_n} yards"
 
 
+RED_ZONE_COLOR = "#FF3030"
+# Short marker between the record and the team name (not a card-edge strip).
+_RED_ZONE_LAMP_PX = 4
+_RED_ZONE_LAMP_HPAD = 4  # clear px on each side of the bar
+_RED_ZONE_LAMP_VPAD = 2  # extends this far above and below the name caps
+_RZ_LAMP_TEXT_KEY = "rz_lamp"
+
+
+def _norm_team_abbr(abbr):
+    """ESPN abbreviation, with a few historical aliases folded together."""
+    key = (abbr or "").strip().upper()
+    return {
+        "WAS": "WSH",
+        "WFT": "WSH",
+        "JAC": "JAX",
+    }.get(key, key)
+
+
+def _parse_ball_spot(text):
+    """Field marker from 'NYG 45', 'ball on NYG 45', or '50'.
+
+    Returns (abbr, yards). Abbr is empty when the feed only gives the number.
+    None when the spot cannot be read. yards is the painted yard line (1–50),
+    not an absolute 1–99 field position.
+    """
+    raw = (text or "").strip()
+    raw = re.sub(r"^ball\s+on\s+", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"\s+", " ", raw).upper()
+    if not raw or raw in ("MIDFIELD", "MID FIELD"):
+        return None
+    if raw in ("50", "MID 50", "50 YARD LINE", "MIDFIELD 50"):
+        return ("", 50)
+    match = re.match(r"^(?:([A-Z]{2,4})\s+)?(\d{1,2})$", raw)
+    if not match:
+        return None
+    try:
+        yards = int(match.group(2))
+    except (TypeError, ValueError):
+        return None
+    return (match.group(1) or "", yards)
+
+
+def _spot_text_for_zone(game):
+    """Yard spot already stored on the game (possession text, else 'at TEAM NN')."""
+    spot = (game.get("ball_on") or "").strip()
+    if spot:
+        return spot
+    down = (game.get("down_distance") or "").strip()
+    match = re.search(
+        r"\bat\s+([A-Za-z]{2,4}\s+\d{1,2}|\d{1,2})\s*$",
+        down,
+        flags=re.IGNORECASE,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def _possession_side(game):
+    """('away'|'home', offense abbr, defense abbr) from possession_id.
+
+    One side only. If both team ids equal the possession id, mark the away side.
+    """
+    poss = str(game.get("possession_id") or "")
+    if not poss:
+        return None
+    away_id = str(game.get("away_id") or "")
+    home_id = str(game.get("home_id") or "")
+    away_abbr = _norm_team_abbr(game.get("away_abbr"))
+    home_abbr = _norm_team_abbr(game.get("home_abbr"))
+    away_has = bool(away_id) and poss == away_id
+    home_has = bool(home_id) and poss == home_id
+    if away_has:
+        return ("away", away_abbr, home_abbr)
+    if home_has:
+        return ("home", home_abbr, away_abbr)
+    return None
+
+
+def _red_zone_chrome(game):
+    """Live red-zone / goal-line chrome, or None.
+
+    Opponent's 20 or closer only. Own side, midfield, and unknown territory
+    return None. Pregame, final, halftime, and other dead-ball breaks return
+    None. pulse is true inside the opponent's 10 so the name-row lamp can
+    breathe in the GUI paint instead of being baked into the cached card.
+    prefix is GOAL LINE at the 5 and in, otherwise RED ZONE.
+    """
+    if not game or (game.get("state") or "") != "in":
+        return None
+    if _break_heading(game):
+        return None
+    side_info = _possession_side(game)
+    if not side_info:
+        return None
+    side, poss_abbr, opp_abbr = side_info
+    parsed = _parse_ball_spot(_spot_text_for_zone(game))
+    if not parsed:
+        return None
+    abbr, yards = parsed
+    abbr = _norm_team_abbr(abbr)
+    if yards <= 0 or yards >= 50:
+        return None
+    if not abbr or not opp_abbr:
+        return None
+    if abbr == poss_abbr or abbr != opp_abbr:
+        return None
+    if yards > 20:
+        return None
+    return {
+        "prefix": "GOAL LINE" if yards <= 5 else "RED ZONE",
+        "pulse": yards <= 10,
+        "side": side,
+        "yards": yards,
+    }
+
+
+def _red_zone_pulse_alpha():
+    """Opacity for the inside-the-10 lamp. One cycle ≈ 0.9s.
+
+    Phase is the repaint clock (vblank / scroll tick). No extra QTimer.
+    """
+    wave = math.sin(time.perf_counter() * (2.0 * math.pi / 0.9))
+    return 0.30 + 0.70 * ((wave + 1.0) * 0.5)
+
+
+def _rz_record_name_gap(has_record, lamp_on, space_w):
+    """Pixels between the record and the team name.
+
+    The usual single space stays. A red-zone side widens that slot just
+    enough for the thin bar plus a little clear space on each side, so the
+    bar does not sit on the record or the name. No record still gets the
+    slot, on the record side of the name.
+    """
+    base = int(space_w) if has_record else 0
+    if not lamp_on:
+        return base
+    slot = int(_RED_ZONE_LAMP_PX + 2 * _RED_ZONE_LAMP_HPAD)
+    return max(base, slot)
+
+
+def _rz_lamp_rect(gap_x, gap_w, baseline, cap):
+    """Card-local logical rect: thin bar, name-cap tall, centered in the gap.
+
+    baseline is the team-name drawText y. cap is the capital height, so the
+    bar tracks the name row (slightly taller than the caps), not the card.
+    """
+    bar_w = float(_RED_ZONE_LAMP_PX)
+    gap_w = float(gap_w)
+    x = float(gap_x) + max(0.0, (gap_w - bar_w) / 2.0)
+    cap = max(1.0, float(cap))
+    h = cap + 2.0 * _RED_ZONE_LAMP_VPAD
+    y = float(baseline) - cap - _RED_ZONE_LAMP_VPAD
+    return (x, y, bar_w, h)
+
+
+def _paint_rz_lamp(painter, x, y, w, h):
+    """Solid red name-row marker. Caller sets painter opacity for the pulse."""
+    w = float(w)
+    h = float(h)
+    if w <= 0 or h <= 0:
+        return
+    painter.fillRect(
+        QtCore.QRectF(float(x), float(y), w, h),
+        QtGui.QColor(RED_ZONE_COLOR),
+    )
+
+
+def _remember_rz_lamp(image, rect):
+    """Store the pulse lamp in card-local logical px so the GUI stamp matches."""
+    if image is None or rect is None:
+        return
+    x, y, w, h = rect
+    image.setText(
+        _RZ_LAMP_TEXT_KEY,
+        f"{float(x):.3f},{float(y):.3f},{float(w):.3f},{float(h):.3f}",
+    )
+
+
+def _read_rz_lamp(image):
+    if image is None:
+        return None
+    raw = image.text(_RZ_LAMP_TEXT_KEY) or ""
+    parts = raw.split(",")
+    if len(parts) != 4:
+        return None
+    try:
+        x, y, w, h = (float(p) for p in parts)
+    except ValueError:
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return (x, y, w, h)
+
+
+def _stamp_rz_pulse(painter, image, card_x, card_y, card_w, view_h):
+    """Pulse lamp in the same slot the cached card would have baked.
+
+    card_x / card_y are the scroll position of the card in logical widget
+    pixels (the same origin drawImage uses). Device pixel ratio stays on the
+    widget painter; the image's ratio is only used to recover the card's
+    logical size so a taller destination maps the name row, not the card top.
+    """
+    rect = _read_rz_lamp(image)
+    if not rect or image is None:
+        return
+    lx, ly, lw, lh = rect
+    dpr = float(image.devicePixelRatio()) or 1.0
+    src_w = image.width() / dpr
+    src_h = image.height() / dpr
+    if src_w <= 0 or src_h <= 0 or card_w <= 0 or view_h <= 0:
+        return
+    sx = float(card_w) / src_w
+    sy = float(view_h) / src_h
+    _paint_rz_lamp(
+        painter,
+        float(card_x) + lx * sx,
+        float(card_y) + ly * sy,
+        lw * sx,
+        lh * sy,
+    )
+
+
+def _scroll_pulse_side(metas, index):
+    """'away'/'home' when this cached card needs a pulsing name-row lamp."""
+    if not metas or index < 0 or index >= len(metas):
+        return ""
+    meta = metas[index] or {}
+    side = meta.get("rz_pulse") or ""
+    return side if side in ("away", "home") else ""
+
+
 def _sit_word_color(game, clock_blue, settings):
     """Fill color for down/distance words (markers stay white separately).
 
-    Priority (highest wins): 4th down gold, else red zone, else possession
-    team color, else clock-blue / white.
+    Priority (highest wins): live red zone / goal line, else 4th down gold,
+    else possession team color, else clock-blue / white. Red zone is the
+    opponent's 20 or closer — the ESPN flag alone does not recolor the line.
     """
+    if _red_zone_chrome(game):
+        return RED_ZONE_COLOR
     if game.get("is_fourth_down"):
         return "#FFD700"
-    if game.get("is_red_zone"):
-        return "#FF4040"
     poss = str(game.get("possession_id") or "")
     if poss:
         if poss == str(game.get("away_id") or ""):
@@ -2678,6 +3055,342 @@ def _extract_scoring_plays(summary):
     return out
 
 
+_BIG_PLAY_YARDS = 20
+
+
+def _compact_espn_play(raw):
+    """Play text, down, yards, and type from an ESPN drive or lastPlay object."""
+    if not isinstance(raw, dict):
+        return None
+    pid = str(raw.get("id") or "").strip()
+    if not pid:
+        return None
+    ptype = raw.get("type") if isinstance(raw.get("type"), dict) else {}
+    start = raw.get("start") if isinstance(raw.get("start"), dict) else {}
+    end = raw.get("end") if isinstance(raw.get("end"), dict) else {}
+    team = raw.get("team") if isinstance(raw.get("team"), dict) else {}
+    start_team = start.get("team") if isinstance(start.get("team"), dict) else {}
+    end_team = end.get("team") if isinstance(end.get("team"), dict) else {}
+    yards = raw.get("statYardage")
+    if yards is None:
+        yards = raw.get("yards")
+    try:
+        yards = int(yards) if yards is not None and yards != "" else None
+    except (TypeError, ValueError):
+        yards = None
+    down = start.get("down")
+    try:
+        down = int(down) if down is not None and down != "" else None
+    except (TypeError, ValueError):
+        down = None
+    try:
+        score_value = int(raw.get("scoreValue") or 0)
+    except (TypeError, ValueError):
+        score_value = 0
+    return {
+        "id": pid,
+        "text": (raw.get("text") or "").strip(),
+        "type_text": (ptype.get("text") or "").strip(),
+        "type_abbr": (ptype.get("abbreviation") or "").strip(),
+        "down": down,
+        "yards": yards,
+        "scoring": _as_bool(raw.get("scoringPlay")),
+        "score_value": score_value,
+        "team_id": str(team.get("id") or ""),
+        "start_team_id": str(start_team.get("id") or ""),
+        "end_team_id": str(end_team.get("id") or ""),
+    }
+
+
+def _extract_drive_plays(summary, situation=None):
+    """Every play id on the summary drives, plus situation.lastPlay if new."""
+    out = []
+    seen = set()
+
+    def add(raw):
+        play = _compact_espn_play(raw)
+        if not play or play["id"] in seen:
+            return
+        seen.add(play["id"])
+        out.append(play)
+
+    drives = (summary or {}).get("drives") or {}
+    current = drives.get("current") if isinstance(drives, dict) else None
+    previous = drives.get("previous") if isinstance(drives, dict) else None
+    ordered = list(previous or [])
+    if isinstance(current, dict):
+        ordered.append(current)
+    for drive in ordered:
+        if not isinstance(drive, dict):
+            continue
+        for raw in drive.get("plays") or []:
+            add(raw)
+    last = situation.get("lastPlay") if isinstance(situation, dict) else None
+    if isinstance(last, dict):
+        add(last)
+    return out
+
+
+def _play_type_blob(play):
+    return f"{play.get('type_text') or ''} {play.get('type_abbr') or ''}".lower()
+
+
+def _gain_yards(play):
+    yards = play.get("yards")
+    if isinstance(yards, int):
+        return yards
+    match = re.search(r"\bfor\s+(-?\d+)\s+yards?\b", play.get("text") or "", re.I)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _nick_for_team_id(game, team_id):
+    tid = str(team_id or "")
+    if not tid:
+        return ""
+    if tid == str(game.get("away_id") or ""):
+        return get_team_nickname(game.get("away_name") or "") or ""
+    if tid == str(game.get("home_id") or ""):
+        return get_team_nickname(game.get("home_name") or "") or ""
+    return ""
+
+
+def _side_abbr_for_nick(game, nick):
+    if not nick:
+        return ""
+    away = get_team_nickname(game.get("away_name") or "") or ""
+    home = get_team_nickname(game.get("home_name") or "") or ""
+    if nick.lower() == away.lower():
+        return (game.get("away_abbr") or "").upper()
+    if nick.lower() == home.lower():
+        return (game.get("home_abbr") or "").upper()
+    return ""
+
+
+def _other_nick(game, nick):
+    away = get_team_nickname(game.get("away_name") or "") or ""
+    home = get_team_nickname(game.get("home_name") or "") or ""
+    if nick and away and nick.lower() == away.lower():
+        return home
+    if nick and home and nick.lower() == home.lower():
+        return away
+    return ""
+
+
+def _nick_in_follow(nick, follow_set):
+    return bool(nick) and nick.lower() in follow_set
+
+
+def _is_punt_or_field_goal(play):
+    blob = _play_type_blob(play)
+    text = (play.get("text") or "").lower()
+    if "punt" in blob or "field goal" in blob:
+        return True
+    if not blob.strip() and ("field goal" in text or re.search(r"\bpunts?\b", text)):
+        return True
+    return False
+
+
+def _is_non_scrimmage(play):
+    """Punts, kicks, and clock stoppages — not a 4th-down try or offensive gain."""
+    if _is_punt_or_field_goal(play):
+        return True
+    blob = _play_type_blob(play)
+    return any(
+        key in blob
+        for key in (
+            "kickoff",
+            "extra point",
+            "extra-point",
+            "two-point",
+            "two point",
+            "timeout",
+            "end of quarter",
+            "end of half",
+            "end of game",
+            "coin toss",
+        )
+    )
+
+
+def _is_interception_play(play):
+    blob = _play_type_blob(play)
+    if "penalty" in blob or "interference" in blob:
+        return False
+    if "interception" in blob:
+        return True
+    return bool(re.search(r"\bintercepted\b", play.get("text") or "", re.I))
+
+
+def _is_lost_fumble_play(play, offense_abbr=""):
+    """Opponent recovered the ball. Own recoveries are not turnovers."""
+    blob = _play_type_blob(play)
+    text = play.get("text") or ""
+    low = text.lower()
+    if "fumble recovery (own)" in blob or "own recovery" in blob:
+        return False
+    if "fumble recovery (opponent)" in blob or "fumble return" in blob:
+        return True
+    if "fumble" in blob and "opponent" in blob:
+        return True
+    if not re.search(r"\bfumbles\b", text, re.I):
+        return False
+    match = re.search(r"recovered by\s+([A-Za-z]{2,3})-", text, re.I)
+    if not match:
+        return False
+    abbr = match.group(1).upper()
+    if offense_abbr and abbr == offense_abbr.upper():
+        return False
+    if re.search(r"\band recovers\b", low) and not match:
+        return False
+    return True
+
+
+def _drive_play_is_scoring(play, scoring_ids):
+    pid = str(play.get("id") or "")
+    if pid and pid in scoring_ids:
+        return True
+    if play.get("scoring"):
+        return True
+    if int(play.get("score_value") or 0) > 0:
+        return True
+    blob = _play_type_blob(play)
+    text = (play.get("text") or "").lower()
+    if "touchdown" in blob or re.search(r"\btouchdown\b", text):
+        return True
+    if "safety" == blob.strip() or blob.startswith("safety "):
+        return True
+    if (
+        "field goal" in blob
+        and "miss" not in blob
+        and "block" not in blob
+        and "no good" not in text
+        and ("good" in blob or "is good" in text)
+    ):
+        return True
+    return False
+
+
+def _is_fourth_down_scrimmage(play):
+    """A snap on 4th down. Punts and field goals are not tries."""
+    if play.get("down") != 4:
+        return False
+    if _is_non_scrimmage(play):
+        return False
+    blob = _play_type_blob(play)
+    text = (play.get("text") or "").lower()
+    if "kneel" in text or "spike" in text:
+        return False
+    if "penalty" in blob and not any(k in blob for k in ("pass", "rush", "sack")):
+        return False
+    abbr = (play.get("type_abbr") or "").lower()
+    if abbr in ("rec", "rush", "run", "pass", "sack", "int", "fum"):
+        return True
+    if any(k in blob for k in ("pass", "rush", "sack", "scramble", "fumble")):
+        return True
+    return bool(re.search(r"\b(pass|rush|sacked|scramble)\b", text))
+
+
+def _is_long_offensive_gain(play):
+    """Non-scoring scrimmage gain of 20+ by the offense. Not returns or kicks."""
+    if _is_non_scrimmage(play):
+        return False
+    blob = _play_type_blob(play)
+    text = (play.get("text") or "").lower()
+    if any(k in blob for k in ("interception", "fumble", "sack", "penalty", "kickoff", "punt")):
+        return False
+    if "kneel" in text or "spike" in text:
+        return False
+    abbr = (play.get("type_abbr") or "").lower()
+    offensive = abbr in ("rec", "rush", "run") or any(
+        k in blob for k in ("reception", "rush", "pass completion", "scramble")
+    )
+    if not offensive and "pass" in blob and "incomplet" not in blob:
+        offensive = True
+    if not offensive:
+        return False
+    yards = _gain_yards(play)
+    return yards is not None and yards >= _BIG_PLAY_YARDS
+
+
+def _short_play_detail(nick, play):
+    text = re.sub(r"\s+", " ", (play.get("text") or "")).strip()
+    if len(text) > 96:
+        text = text[:93].rstrip() + "..."
+    if text:
+        return f"{nick}: {text}"
+    return nick
+
+
+def _full_name_for_nick(game, nick):
+    for side in ("away", "home"):
+        full = game.get(f"{side}_name") or ""
+        if nick and (get_team_nickname(full) or "").lower() == nick.lower():
+            return full
+    return nick
+
+
+def _classify_big_play(game, play, follow_set, scoring_ids):
+    """One banner category for a followed team, or None.
+
+    Scoring plays are left to the scoring banner. Priority is turnover,
+    then a 4th-down scrimmage try, then a 20+ yard offensive gain.
+    """
+    if _drive_play_is_scoring(play, scoring_ids):
+        return None
+    follow_set = {str(n).lower() for n in (follow_set or [])}
+    if not follow_set:
+        return None
+    offense = _nick_for_team_id(game, play.get("start_team_id"))
+    end_nick = _nick_for_team_id(game, play.get("end_team_id"))
+    play_nick = _nick_for_team_id(game, play.get("team_id"))
+    taker = ""
+    if end_nick and (not offense or end_nick.lower() != offense.lower()):
+        taker = end_nick
+    elif play_nick and (not offense or play_nick.lower() != offense.lower()):
+        taker = play_nick
+
+    nick = ""
+    word = ""
+    if _is_interception_play(play):
+        word = "INTERCEPTION"
+    elif _is_lost_fumble_play(play, _side_abbr_for_nick(game, offense)):
+        word = "FUMBLE"
+    if word:
+        if _nick_in_follow(taker, follow_set):
+            nick = taker
+        elif _nick_in_follow(offense, follow_set):
+            nick = offense
+        if nick:
+            return (nick, f"{nick.upper()} {word}!", _short_play_detail(nick, play))
+
+    if _is_fourth_down_scrimmage(play):
+        if _nick_in_follow(offense, follow_set):
+            nick = offense
+        else:
+            other = _other_nick(game, offense) if offense else ""
+            if _nick_in_follow(other, follow_set):
+                nick = other
+            elif not offense:
+                away = get_team_nickname(game.get("away_name") or "") or ""
+                home = get_team_nickname(game.get("home_name") or "") or ""
+                if _nick_in_follow(away, follow_set):
+                    nick = away
+                elif _nick_in_follow(home, follow_set):
+                    nick = home
+        if nick:
+            return (nick, f"{nick.upper()} FOURTH DOWN!", _short_play_detail(nick, play))
+
+    if _is_long_offensive_gain(play) and _nick_in_follow(offense, follow_set):
+        return (
+            offense,
+            f"{offense.upper()} BIG PLAY!",
+            _short_play_detail(offense, play),
+        )
+    return None
+
+
 def _scoring_alert_team_label(play, team_label):
     """Nickname casing for scoring flash (Giants, not GIANTS)."""
     label = (team_label or "TEAM").strip()
@@ -2794,8 +3507,40 @@ def _td_music_team_order():
 
 
 def _td_music_clip_path(nick):
+    """Built-in audio/td/{Nick}.mp3, or None when that file is not on disk."""
     paths = _load_td_music_clips()
     return paths.get((nick or "").strip().lower())
+
+
+def _builtin_td_display_path(nick):
+    found = _td_music_clip_path(nick)
+    if found:
+        return found
+    return os.path.join(TD_CLIPS_DIR, f"{nick}.mp3")
+
+
+def _custom_td_sound_path(nick, files):
+    """Stored custom path for nick, even if the file is missing. Empty if unset."""
+    if not isinstance(files, dict):
+        return ""
+    nick = (nick or "").strip()
+    if nick in files:
+        return str(files.get(nick) or "").strip()
+    for key, val in files.items():
+        if str(key or "").strip().lower() == nick.lower():
+            return str(val or "").strip()
+    return ""
+
+
+def _resolve_td_music_path(nick, settings=None, custom_files=None):
+    """Custom file when it is set and exists; otherwise the built-in mp3."""
+    if custom_files is None:
+        settings = settings if settings is not None else get_settings()
+        custom_files = settings.get("td_sound_files") or {}
+    custom = _custom_td_sound_path(nick, custom_files)
+    if custom and os.path.isfile(custom):
+        return custom
+    return _td_music_clip_path(nick) or ""
 
 
 def _mci_send(cmd, quiet_errors=None):
@@ -3022,6 +3767,7 @@ def _parse_event(event, summary=None):
                         home_qbs.append(entry)
 
     scoring_plays = _extract_scoring_plays(summary) if summary else []
+    drive_plays = _extract_drive_plays(summary, situation) if summary or situation else []
 
     away_post = {"nick": "", "team_full": "", "sections": []}
     home_post = {"nick": "", "team_full": "", "sections": []}
@@ -3068,6 +3814,7 @@ def _parse_event(event, summary=None):
         "kickoff_day": kickoff_day,
         "start": start,
         "scoring_plays": scoring_plays,
+        "drive_plays": drive_plays,
     }
 
 
@@ -3153,6 +3900,7 @@ def _test_game(
         "kickoff_day": kickoff_day,
         "start": "",
         "scoring_plays": list(scoring_plays or []),
+        "drive_plays": [],
     }
 
 
@@ -3930,12 +4678,16 @@ def fetch_nfl_games(settings=None):
     if need_summary:
         def _one(eid):
             try:
-                return eid, _http_get(ESPN_SUMMARY, params={"event": eid})
+                data = _http_get(ESPN_SUMMARY, params={"event": eid})
+                # json parse holds the GIL; yield so a scroll frame can run
+                # before the next summary.
+                time.sleep(0)
+                return eid, data
             except Exception as ex:
                 print(f"[ESPN] summary {eid} failed: {ex}")
                 return eid, None
 
-        with ThreadPoolExecutor(max_workers=min(8, len(need_summary))) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             futs = [pool.submit(_one, eid) for eid in need_summary]
             for fut in as_completed(futs):
                 eid, sm = fut.result()
@@ -4074,17 +4826,21 @@ _GLOW_TEXT_PAD = 22   # extra room so text bloom can spread past glyphs
 
 
 def _approx_blur_pixmap(pm, strength=3):
-    """Soft blur via downscale then upscale (no Qt GraphicsBlur needed)."""
+    """Soft blur via downscale then upscale (no Qt GraphicsBlur needed).
+
+    FastTransformation keeps a cold team-name halo from holding the GIL
+    long enough to skip several scroll refreshes.
+    """
     if pm is None or pm.isNull() or strength <= 1:
         return pm
     w, h = pm.width(), pm.height()
     sw = max(1, w // strength)
     sh = max(1, h // strength)
     small = pm.scaled(
-        sw, sh, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation
+        sw, sh, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.FastTransformation
     )
     return small.scaled(
-        w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation
+        w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.FastTransformation
     )
 
 
@@ -4157,8 +4913,11 @@ def _text_glow_layers(font, text, glow_color):
     gp.end()
 
     bloom = _approx_blur_pixmap(glow, strength=8)
+    time.sleep(0)
     bloom = _approx_blur_pixmap(bloom, strength=6)
+    time.sleep(0)
     bloom = _approx_blur_pixmap(bloom, strength=4)
+    time.sleep(0)
     wide = _approx_blur_pixmap(bloom, strength=7)
     layers = (bloom, wide, ox, oy)
     _glow_cache_put(_GLOW_LAYER_CACHE, key, layers, 1600)
@@ -4412,6 +5171,8 @@ def _game_base_key(game, qb_rotate_index, settings):
         if game.get("state") == "pre" else "",
         game.get("away_record"),
         game.get("home_record"),
+        # Red-zone side widens that team's record/name gap in the base image.
+        (_red_zone_chrome(game) or {}).get("side") or "",
         _score_is_wide(game.get("away_score")),
         _score_is_wide(game.get("home_score")),
         bool(settings.get("show_possession", True)),
@@ -4760,8 +5521,13 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     # include the record strings so cards rebuild after that change.
     away_rec = (game.get("away_record") or "").strip()
     home_rec = (game.get("home_record") or "").strip()
-    away_rec_gap = tiny_m.horizontalAdvance(" ") if away_rec else 0
-    home_rec_gap = tiny_m.horizontalAdvance(" ") if home_rec else 0
+    # Territory comes from the stored spot, even when the spot is hidden.
+    # Only the offensive team in the red zone gets a wider record|name slot.
+    rz_chrome = _red_zone_chrome(game)
+    rz_side = (rz_chrome or {}).get("side") or ""
+    _rec_space = tiny_m.horizontalAdvance(" ")
+    away_rec_gap = _rz_record_name_gap(bool(away_rec), rz_side == "away", _rec_space)
+    home_rec_gap = _rz_record_name_gap(bool(home_rec), rz_side == "home", _rec_space)
     away_rec_w = tiny_m.horizontalAdvance(away_rec) if away_rec else 0
     home_rec_w = tiny_m.horizontalAdvance(home_rec) if home_rec else 0
     away_name_total = away_name_w + away_rec_gap + away_rec_w
@@ -4850,6 +5616,8 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
         # LED Ozone face has no readable lowercase ( "1st" draws as "1SC" ).
         clock_text = status_detail.upper()
         situation_line = _live_situation_line(down, ball_on).upper()
+        if rz_chrome and situation_line:
+            situation_line = f"{rz_chrome['prefix']}  {situation_line}"
         play_text = bottom_row.upper()
         # Down line: same Ozone LED face as team names / scores / quarter table.
         sit_font = QtGui.QFont(host.situation_font)
@@ -4866,7 +5634,8 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
         sit_font.setPixelSize(sit_px0)
         sit_m = QtGui.QFontMetrics(sit_font)
         _clock_budget = time_m.horizontalAdvance("12:00 - 2ND")
-        _down_budget = sit_m.horizontalAdvance("1ST & GOAL ON WSH 49")
+        # Reserve the goal-line prefix so a red-zone line is not clipped.
+        _down_budget = sit_m.horizontalAdvance("GOAL LINE  1ST & GOAL ON WSH 49")
         center_main_w = max(int(_clock_budget), int(_down_budget), 48)
         max_play_lines = 3
         lp_lines = []
@@ -5042,6 +5811,8 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
 
     x = pad
     # Away name (right-justified in block); record OUTSIDE left of name.
+    # Red-zone bar sits in the gap: record | bar | name.
+    away_lamp_gap_x = None
     painter.setFont(host.main_font)
     _nx = x + away_block - away_name_total
     if paint_static and away_rec:
@@ -5051,8 +5822,11 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
         else:
             painter.setPen(QtGui.QColor("#BDBDBD"))
             painter.drawText(_nx, name_y, away_rec)
-        _nx = _nx + away_rec_w + away_rec_gap
         painter.setFont(host.main_font)
+    if away_rec or rz_side == "away":
+        if rz_side == "away":
+            away_lamp_gap_x = _nx + away_rec_w
+        _nx = _nx + away_rec_w + away_rec_gap
     if paint_static and (glow_names or glow_all):
         # Team-color glow when name glow on; faint white under glow_all alone
         _gc = away_color if glow_names else QtGui.QColor(255, 255, 255)
@@ -5258,7 +6032,13 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
                     painter.setPen(QtGui.QColor(fill))
                     painter.drawText(tx, ty, text)
             elif kind == "sit":
-                for piece, is_mark in _sit_color_segments(text):
+                # Red zone paints the whole line red, including '&' and 'ON'.
+                pieces = (
+                    ((text, False),)
+                    if rz_chrome
+                    else _sit_color_segments(text)
+                )
+                for piece, is_mark in pieces:
                     color = "#FFFFFF" if is_mark else fill
                     if glow_all:
                         _draw_text_glow(painter, tx, ty, piece, color, "#FFFFFF")
@@ -5319,6 +6099,8 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     elif paint_static:
         painter.setPen(home_color)
         painter.drawText(x, name_y, home_label)
+    # Home order is mirrored: name | bar | record.
+    home_lamp_gap_x = (x + home_name_w) if rz_side == "home" else None
     if paint_static and home_rec:
         painter.setFont(host.tiny_font)
         rx = x + home_name_w + home_rec_gap
@@ -5333,7 +6115,20 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             "#BDBDBD", glow=glow_all, glow_color="#FFFFFF", faux_bold=qb_faux,
         )
 
+    # Steady lamp only (opponent's 20 through 11), in the record/name gap.
+    # Inside the 10 the same rect is stored and pulsed in the GUI paint so a
+    # cached pixmap does not freeze one frame of the blink.
+    lamp_rect = None
+    if rz_side == "away" and away_lamp_gap_x is not None:
+        lamp_rect = _rz_lamp_rect(away_lamp_gap_x, away_rec_gap, name_y, cap)
+    elif rz_side == "home" and home_lamp_gap_x is not None:
+        lamp_rect = _rz_lamp_rect(home_lamp_gap_x, home_rec_gap, name_y, cap)
+    if paint_live and lamp_rect and not rz_chrome.get("pulse"):
+        _paint_rz_lamp(painter, *lamp_rect)
+
     painter.end()
+    if layer != "base" and lamp_rect and rz_chrome.get("pulse"):
+        _remember_rz_lamp(image, lamp_rect)
     return image
 
 
@@ -5489,6 +6284,10 @@ def _ticker_dialog_stylesheet():
         border: 1px solid #1e3a1e;
         background-color: rgba(6, 12, 6, 180);
     }}
+    QDialog#TickerChromeDialog QScrollArea#SettingsPageScroll {{
+        border: none;
+        background: transparent;
+    }}
     QDialog#TickerChromeDialog QAbstractScrollArea {{
         background-color: rgba(6, 12, 6, 180);
         border: none;
@@ -5556,10 +6355,325 @@ def _paint_ticker_led_backdrop(widget, painter):
 
 
 def _apply_ticker_dialog_chrome(dialog):
-    """Stamp Settings / About with the ticker LED look."""
+    """Opt-in green LED chrome. About and Settings use their own stylesheets."""
     dialog.setObjectName("TickerChromeDialog")
     dialog.setAttribute(QtCore.Qt.WA_StyledBackground, True)
     dialog.setStyleSheet(_ticker_dialog_stylesheet())
+
+
+def _settings_dialog_stylesheet():
+    """Readable UI face and neutral white-on-dark text for Settings only."""
+    return """
+    QDialog#SettingsDialog {
+        background: transparent;
+        color: #f2f2f2;
+        font-family: "Segoe UI", "Segoe UI Variable", sans-serif;
+        font-size: 11pt;
+    }
+    QDialog#SettingsDialog QWidget {
+        font-family: "Segoe UI", "Segoe UI Variable", sans-serif;
+        font-size: 11pt;
+        color: #f2f2f2;
+        background: transparent;
+    }
+    QDialog#SettingsDialog QLabel#TickerDialogHeader {
+        color: #ffffff;
+        font-size: 16pt;
+        font-weight: 600;
+        background: transparent;
+    }
+    QDialog#SettingsDialog QTabWidget::pane {
+        border: 1px solid #2c2c2c;
+        background-color: rgba(16, 16, 16, 220);
+        top: -1px;
+    }
+    QDialog#SettingsDialog QTabBar::tab {
+        background-color: #141414;
+        color: #e4e4e4;
+        font-size: 11pt;
+        padding: 8px 16px;
+        border: 1px solid #2c2c2c;
+        margin-right: 2px;
+        min-width: 72px;
+    }
+    QDialog#SettingsDialog QTabBar::tab:selected {
+        background-color: #2a2a2a;
+        color: #ffffff;
+        border-bottom-color: #2a2a2a;
+    }
+    QDialog#SettingsDialog QTabBar::tab:hover {
+        color: #ffffff;
+    }
+    QDialog#SettingsDialog QLabel {
+        color: #f2f2f2;
+        background: transparent;
+    }
+    QDialog#SettingsDialog QLabel:disabled {
+        color: #8a8a8a;
+    }
+    QDialog#SettingsDialog QGroupBox {
+        color: #ffffff;
+        font-size: 12pt;
+        border: 1px solid #333333;
+        border-radius: 0;
+        margin-top: 14px;
+        padding-top: 12px;
+        background-color: rgba(14, 14, 14, 170);
+    }
+    QDialog#SettingsDialog QGroupBox::title {
+        subcontrol-origin: margin;
+        left: 10px;
+        padding: 0 6px;
+        color: #ffffff;
+        font-size: 12pt;
+        font-weight: 600;
+    }
+    QDialog#SettingsDialog QLineEdit,
+    QDialog#SettingsDialog QSpinBox,
+    QDialog#SettingsDialog QComboBox,
+    QDialog#SettingsDialog QListWidget,
+    QDialog#SettingsDialog QTableWidget,
+    QDialog#SettingsDialog QTextEdit,
+    QDialog#SettingsDialog QPlainTextEdit {
+        background-color: #121212;
+        color: #f4f4f4;
+        border: 1px solid #3a3a3a;
+        border-radius: 0;
+        padding: 3px 6px;
+        selection-background-color: #3a3a3a;
+        selection-color: #ffffff;
+    }
+    QDialog#SettingsDialog QLineEdit:disabled,
+    QDialog#SettingsDialog QSpinBox:disabled,
+    QDialog#SettingsDialog QComboBox:disabled,
+    QDialog#SettingsDialog QListWidget:disabled,
+    QDialog#SettingsDialog QTableWidget:disabled {
+        color: #8a8a8a;
+        background-color: #101010;
+        border-color: #2a2a2a;
+    }
+    QDialog#SettingsDialog QComboBox::drop-down {
+        border: none;
+        width: 20px;
+    }
+    QDialog#SettingsDialog QComboBox QAbstractItemView {
+        background-color: #161616;
+        color: #f4f4f4;
+        border: 1px solid #3a3a3a;
+        selection-background-color: #3a3a3a;
+        selection-color: #ffffff;
+    }
+    QDialog#SettingsDialog QCheckBox {
+        color: #f2f2f2;
+        spacing: 8px;
+    }
+    QDialog#SettingsDialog QCheckBox:disabled {
+        color: #8a8a8a;
+    }
+    QDialog#SettingsDialog QCheckBox::indicator {
+        width: 14px;
+        height: 14px;
+        border: 1px solid #6a6a6a;
+        background: #121212;
+    }
+    QDialog#SettingsDialog QCheckBox::indicator:checked {
+        background: #e6e6e6;
+        border-color: #c8c8c8;
+    }
+    QDialog#SettingsDialog QCheckBox::indicator:disabled {
+        border-color: #3a3a3a;
+        background: #1a1a1a;
+    }
+    QDialog#SettingsDialog QCheckBox::indicator:checked:disabled {
+        background: #6a6a6a;
+        border-color: #4a4a4a;
+    }
+    QDialog#SettingsDialog QPushButton {
+        background-color: #1a1a1a;
+        color: #f4f4f4;
+        border: 1px solid #3a3a3a;
+        border-radius: 0;
+        padding: 7px 16px;
+        min-height: 22px;
+    }
+    QDialog#SettingsDialog QPushButton:hover {
+        background-color: #262626;
+        border-color: #5a5a5a;
+        color: #ffffff;
+    }
+    QDialog#SettingsDialog QPushButton:pressed {
+        background-color: #111111;
+    }
+    QDialog#SettingsDialog QPushButton:disabled {
+        color: #8a8a8a;
+        background-color: #141414;
+        border-color: #2a2a2a;
+    }
+    QDialog#SettingsDialog QDialogButtonBox QPushButton {
+        min-width: 88px;
+    }
+    QDialog#SettingsDialog QHeaderView::section {
+        background-color: #161616;
+        color: #f2f2f2;
+        border: 1px solid #2c2c2c;
+        padding: 5px 8px;
+        font-size: 11pt;
+    }
+    QDialog#SettingsDialog QTableWidget {
+        gridline-color: #2c2c2c;
+        color: #f4f4f4;
+        outline: none;
+    }
+    QDialog#SettingsDialog QTableWidget::item {
+        color: #f4f4f4;
+        padding: 4px;
+    }
+    QDialog#SettingsDialog QScrollArea {
+        border: 1px solid #2c2c2c;
+        background-color: rgba(12, 12, 12, 180);
+    }
+    QDialog#SettingsDialog QScrollArea#SettingsPageScroll {
+        border: none;
+        background: transparent;
+    }
+    QDialog#SettingsDialog QAbstractScrollArea {
+        background-color: rgba(12, 12, 12, 180);
+        border: none;
+    }
+    QDialog#SettingsDialog QAbstractScrollArea::viewport {
+        background: transparent;
+    }
+    QDialog#SettingsDialog QListWidget::item {
+        color: #f2f2f2;
+    }
+    QDialog#SettingsDialog QListWidget::item:selected {
+        background-color: #3a3a3a;
+        color: #ffffff;
+    }
+    QDialog#SettingsDialog QScrollBar:vertical {
+        background: #101010;
+        width: 10px;
+        margin: 0;
+    }
+    QDialog#SettingsDialog QScrollBar::handle:vertical {
+        background: #4a4a4a;
+        min-height: 24px;
+    }
+    QDialog#SettingsDialog QScrollBar::add-line:vertical,
+    QDialog#SettingsDialog QScrollBar::sub-line:vertical {
+        height: 0;
+    }
+    QDialog#SettingsDialog QScrollBar:horizontal {
+        background: #101010;
+        height: 10px;
+    }
+    QDialog#SettingsDialog QScrollBar::handle:horizontal {
+        background: #4a4a4a;
+        min-width: 24px;
+    }
+    QDialog#SettingsDialog QSlider::groove:horizontal {
+        height: 6px;
+        background: #2a2a2a;
+        border: 1px solid #333333;
+    }
+    QDialog#SettingsDialog QSlider::handle:horizontal {
+        background: #e0e0e0;
+        width: 12px;
+        margin: -5px 0;
+        border: 1px solid #9a9a9a;
+    }
+    QDialog#SettingsDialog QSlider::handle:horizontal:disabled {
+        background: #6a6a6a;
+        border-color: #4a4a4a;
+    }
+    QDialog#SettingsDialog QSlider::sub-page:horizontal {
+        background: #5a5a5a;
+    }
+    QDialog#SettingsDialog QToolTip {
+        background-color: #1a1a1a;
+        color: #f4f4f4;
+        border: 1px solid #3a3a3a;
+    }
+    """
+
+
+def _apply_settings_dialog_chrome(dialog):
+    """Settings only: Segoe UI and white text."""
+    dialog.setObjectName("SettingsDialog")
+    dialog.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+    ui_font = QtGui.QFont("Segoe UI", 11)
+    dialog.setFont(ui_font)
+    dialog.setStyleSheet(_settings_dialog_stylesheet())
+
+
+def _about_dialog_stylesheet():
+    """Segoe UI body on a neutral dark dialog. Ozone is the wordmark only."""
+    fam = _ticker_ui_font_family().replace("\\", "\\\\").replace('"', '\\"')
+    return f"""
+    QDialog#AboutDialog {{
+        background: transparent;
+        color: #f2f2f2;
+        font-family: "Segoe UI", "Segoe UI Variable", sans-serif;
+        font-size: 11pt;
+    }}
+    QDialog#AboutDialog QWidget {{
+        font-family: "Segoe UI", "Segoe UI Variable", sans-serif;
+        font-size: 11pt;
+        color: #f2f2f2;
+        background: transparent;
+    }}
+    QDialog#AboutDialog QLabel#AboutTitle {{
+        color: #ffffff;
+        font-family: "{fam}";
+        font-size: 36px;
+        font-weight: 700;
+        background: transparent;
+    }}
+    QDialog#AboutDialog QLabel {{
+        color: #f2f2f2;
+        background: transparent;
+    }}
+    QDialog#AboutDialog QLabel:disabled {{
+        color: #8a8a8a;
+    }}
+    QDialog#AboutDialog QPushButton {{
+        background-color: #1a1a1a;
+        color: #f4f4f4;
+        border: 1px solid #3a3a3a;
+        border-radius: 0;
+        padding: 7px 16px;
+        min-height: 22px;
+    }}
+    QDialog#AboutDialog QPushButton:hover {{
+        background-color: #262626;
+        border-color: #5a5a5a;
+        color: #ffffff;
+    }}
+    QDialog#AboutDialog QPushButton:pressed {{
+        background-color: #111111;
+    }}
+    QDialog#AboutDialog QPushButton:disabled {{
+        color: #8a8a8a;
+        background-color: #141414;
+        border-color: #2a2a2a;
+    }}
+    QDialog#AboutDialog QDialogButtonBox QPushButton {{
+        min-width: 88px;
+    }}
+    QDialog#AboutDialog QToolTip {{
+        background-color: #1a1a1a;
+        color: #f4f4f4;
+        border: 1px solid #3a3a3a;
+    }}
+    """
+
+
+def _apply_about_dialog_chrome(dialog):
+    """About only: Segoe UI body, white text, Ozone reserved for the title."""
+    dialog.setObjectName("AboutDialog")
+    dialog.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+    dialog.setFont(QtGui.QFont("Segoe UI", 11))
+    dialog.setStyleSheet(_about_dialog_stylesheet())
 
 
 class TickerChromeDialog(QtWidgets.QDialog):
@@ -5573,52 +6687,119 @@ class TickerChromeDialog(QtWidgets.QDialog):
 
 
 class AboutDialog(TickerChromeDialog):
-    """About box styled like the ticker face."""
+    """About box: Ozone wordmark, Segoe UI body, same dark chrome as Settings."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("About NFL-TCKR")
         self.setModal(True)
-        self.setMinimumWidth(420)
-        _apply_ticker_dialog_chrome(self)
+        _apply_about_dialog_chrome(self)
 
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 16)
-        layout.setSpacing(10)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 16)
+        root.setSpacing(10)
+        # Minimum size tracks the labels and OK button, so the dialog opens
+        # tall and wide enough for the full block with no scroll area.
+        root.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
 
         brand = QtWidgets.QLabel("NFL-TCKR")
+        brand.setObjectName("AboutTitle")
         bf = QtGui.QFont(_ticker_ui_font_family())
         bf.setPixelSize(36)
         bf.setBold(True)
         brand.setFont(bf)
         brand.setAlignment(QtCore.Qt.AlignCenter)
-        brand.setStyleSheet("color: #b8ffb8; background: transparent;")
-        layout.addWidget(brand)
+        brand.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred,
+            QtWidgets.QSizePolicy.Fixed,
+        )
+        root.addWidget(brand)
 
         ver = QtWidgets.QLabel(f"v{VERSION}")
-        vf = QtGui.QFont(_ticker_ui_font_family())
-        vf.setPixelSize(14)
-        ver.setFont(vf)
         ver.setAlignment(QtCore.Qt.AlignCenter)
-        ver.setStyleSheet("color: #6a9a6a; background: transparent;")
-        layout.addWidget(ver)
+        ver.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred,
+            QtWidgets.QSizePolicy.Fixed,
+        )
+        root.addWidget(ver)
 
+        site = "https://krypdoh.github.io/NFL-TCKR"
         body = QtWidgets.QLabel(
             "Author: Paul R. Charovkine [krypdoh]<br>"
             "Copyright: 2026 All Rights Reserved<br><br>"
-            'Website: <a href="https://github.com/krypdoh/NFL-TCKR" '
-            'style="color:#8adf8a;">github.com/krypdoh/NFL-TCKR</a>'
+            f'Website: <a href="{site}" style="color:#f4f4f4;">{site}</a>'
         )
+        body.setFont(QtGui.QFont("Segoe UI", 11))
         body.setTextFormat(QtCore.Qt.RichText)
         body.setOpenExternalLinks(True)
         body.setTextInteractionFlags(QtCore.Qt.TextBrowserInteraction)
+        body.setWordWrap(False)
         body.setAlignment(QtCore.Qt.AlignCenter)
-        body.setStyleSheet("color: #c8f0c8; background: transparent;")
-        layout.addWidget(body)
+        # QLabel's rich-text hint is the raw string width; margin keeps
+        # the URL glyphs inside the label instead of on the clip edge.
+        body.setMargin(10)
+        body.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred,
+            QtWidgets.QSizePolicy.Fixed,
+        )
+        root.addWidget(body)
 
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok)
         buttons.accepted.connect(self.accept)
-        layout.addWidget(buttons)
+        root.addWidget(buttons)
+        self.adjustSize()
+
+
+class _SettingsPageScroll(QtWidgets.QScrollArea):
+    """Keep a settings page at its layout height so rows are not compressed."""
+
+    def __init__(self, page, object_name="SettingsPageScroll"):
+        super().__init__()
+        self._fitting = False
+        self.setObjectName(object_name)
+        self.setWidgetResizable(False)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        lay = page.layout()
+        if lay is not None:
+            lay.setSizeConstraint(QtWidgets.QLayout.SetMinimumSize)
+        page.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred,
+            QtWidgets.QSizePolicy.Minimum,
+        )
+        self.setWidget(page)
+
+    def _fit_page(self):
+        page = self.widget()
+        if page is None:
+            return
+        for _ in range(4):
+            min_w = max(page.minimumSizeHint().width(), page.minimumWidth())
+            width = max(self.viewport().width(), min_w)
+            if page.hasHeightForWidth():
+                height = page.heightForWidth(width)
+            else:
+                height = page.sizeHint().height()
+            height = max(height, page.minimumSizeHint().height(), page.minimumHeight())
+            target = QtCore.QSize(width, height)
+            if page.size() == target:
+                return
+            page.resize(target)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._fitting:
+            return
+        self._fitting = True
+        try:
+            self._fit_page()
+        finally:
+            self._fitting = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_page()
 
 
 class SettingsDialog(TickerChromeDialog):
@@ -5630,7 +6811,11 @@ class SettingsDialog(TickerChromeDialog):
         self.setMinimumSize(780, 520)
         self.settings = dict(settings)
         self.color_buttons = {}
-        _apply_ticker_dialog_chrome(self)
+        self._td_sound_files = {}
+        self._td_file_edits = {}
+        self._shortcuts_table = None
+        self._fitting_shortcuts = False
+        _apply_settings_dialog_chrome(self)
 
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 12)
@@ -5638,18 +6823,12 @@ class SettingsDialog(TickerChromeDialog):
 
         header = QtWidgets.QLabel("NFL-TCKR  ·  SETTINGS")
         header.setObjectName("TickerDialogHeader")
-        hf = QtGui.QFont(_ticker_ui_font_family())
-        hf.setPixelSize(22)
-        hf.setBold(True)
-        header.setFont(hf)
-        header.setStyleSheet(
-            "color: #b8ffb8; background: transparent; letter-spacing: 1px;"
-        )
         root.addWidget(header)
 
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self._create_general_tab(), "General")
+        self.tabs.addTab(self._create_sounds_tab(), "Sounds")
         self.tabs.addTab(self._create_leaders_tab(), "Leaders")
         self.tabs.addTab(self._create_shortcuts_tab(), "Shortcuts")
         self.tabs.addTab(self._create_team_colors_tab(), "Team Colors")
@@ -5663,9 +6842,32 @@ class SettingsDialog(TickerChromeDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self._fit_shortcuts_table)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_shortcuts_table()
+
+    def done(self, result):
+        parent = self.parent()
+        stop = getattr(parent, "_stop_td_preview", None)
+        if stop is not None:
+            stop()
+        super().done(result)
+
+    def _settings_scroll(self, page):
+        """Keep row spacing. A shorter window scrolls instead of compressing rows."""
+        return _SettingsPageScroll(page)
+
     def _create_general_tab(self):
         widget = QtWidgets.QWidget()
         layout = QtWidgets.QFormLayout(widget)
+        layout.setVerticalSpacing(10)
+        layout.setHorizontalSpacing(18)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setFormAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
         settings = self.settings
 
         self.speed = QtWidgets.QSpinBox()
@@ -5776,13 +6978,16 @@ class SettingsDialog(TickerChromeDialog):
         )
         layout.addRow(self.follow_score_toasts)
 
-        self.play_td_music = QtWidgets.QCheckBox("Play Team's TD Music")
-        self.play_td_music.setChecked(bool(settings.get("play_td_music", False)))
-        self.play_td_music.setToolTip(
-            "On a touchdown, play that team's clip from audio/td/ for 8 seconds "
-            "(fades out from 7s–8s). Uses the same Follow filter as scoring alerts."
+        self.big_play_alerts = QtWidgets.QCheckBox(
+            "Big play alerts for followed teams"
         )
-        layout.addRow(self.play_td_music)
+        self.big_play_alerts.setChecked(bool(settings.get("big_play_alerts", True)))
+        self.big_play_alerts.setToolTip(
+            "Banner when a Follow team forces or loses a turnover, faces a "
+            "4th-down scrimmage try, or gains 20+ yards. No TD song. "
+            "Scoring plays stay on the scoring banner only."
+        )
+        layout.addRow(self.big_play_alerts)
 
         self.standings_when_idle = QtWidgets.QCheckBox(
             "Show division standings when no live games"
@@ -5942,7 +7147,168 @@ class SettingsDialog(TickerChromeDialog):
         self.live_only.setChecked(settings.get("live_games_only", False))
         layout.addRow(self.live_only)
 
-        return widget
+        return self._settings_scroll(widget)
+
+    def _create_sounds_tab(self):
+        """TD music enable, volume, and per-team clip (built-in or custom)."""
+        widget = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(widget)
+        layout.setAlignment(QtCore.Qt.AlignTop)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+        settings = self.settings
+        _normalize_sound_settings(settings)
+
+        intro = QtWidgets.QLabel(
+            "Touchdown music plays for 8 seconds and fades out over the last "
+            "second. Pick a custom mp3 or wav per team, or leave the built-in "
+            "clip in audio/td/."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.play_td_music = QtWidgets.QCheckBox("Play Team's TD Music")
+        self.play_td_music.setChecked(bool(settings.get("play_td_music", False)))
+        self.play_td_music.setToolTip(
+            "On a touchdown, play that team's clip for 8 seconds "
+            "(fades from 7s–8s) at the volume below. Custom file when set "
+            "and the file exists; otherwise audio/td/{Team}.mp3."
+        )
+        layout.addWidget(self.play_td_music)
+
+        volume = _td_music_volume_pct(settings)
+        self.td_volume = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.td_volume.setRange(0, 100)
+        self.td_volume.setValue(volume)
+        self.td_volume.setMinimumWidth(160)
+        self.td_volume.setToolTip("0 is silent. Applies to touchdowns and preview.")
+        self._td_volume_label = QtWidgets.QLabel(f"{volume}")
+        self._td_volume_label.setFixedWidth(40)
+        self.td_volume.valueChanged.connect(
+            lambda v: self._td_volume_label.setText(f"{v}")
+        )
+        vol_row = QtWidgets.QHBoxLayout()
+        vol_row.addWidget(self.td_volume)
+        vol_row.addWidget(self._td_volume_label)
+        vol_form = QtWidgets.QFormLayout()
+        vol_form.setContentsMargins(0, 0, 0, 0)
+        vol_form.setHorizontalSpacing(18)
+        vol_form.addRow("Sounds Volume:", vol_row)
+        layout.addLayout(vol_form)
+
+        hint = QtWidgets.QLabel(
+            "Preview plays the resolved file at this volume and does not show a banner."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self._td_sound_files = dict(settings.get("td_sound_files") or {})
+        self._td_file_edits = {}
+        grid_host = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(grid_host)
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(2, 1)
+        headers = ("Team", "", "File", "", "")
+        for col, text in enumerate(headers):
+            if not text:
+                continue
+            label = QtWidgets.QLabel(text)
+            label.setStyleSheet("font-weight: 600;")
+            grid.addWidget(label, 0, col)
+        play_icon = self.style().standardIcon(QtWidgets.QStyle.SP_MediaPlay)
+        for row, nick in enumerate(_all_team_nicks(), start=1):
+            name = QtWidgets.QLabel(nick)
+            name.setMinimumWidth(108)
+            preview = QtWidgets.QPushButton()
+            preview.setIcon(play_icon)
+            preview.setFixedSize(36, 32)
+            preview.setStyleSheet(
+                "QPushButton { padding: 2px; min-height: 0px; min-width: 0px; "
+                "background-color: #1a1a1a; color: #f4f4f4; "
+                "border: 1px solid #3a3a3a; }"
+                "QPushButton:hover { background-color: #262626; "
+                "border-color: #5a5a5a; }"
+            )
+            preview.setToolTip(f"Preview {nick}")
+            preview.clicked.connect(
+                lambda _checked=False, n=nick: self._preview_td_sound(n)
+            )
+            path_edit = QtWidgets.QLineEdit()
+            path_edit.setReadOnly(True)
+            custom_btn = QtWidgets.QPushButton("Custom…")
+            custom_btn.setToolTip("Choose an mp3 or wav for this team")
+            custom_btn.clicked.connect(
+                lambda _checked=False, n=nick: self._choose_td_sound(n)
+            )
+            clear_btn = QtWidgets.QPushButton("Clear")
+            clear_btn.setToolTip("Use the built-in audio/td clip")
+            clear_btn.clicked.connect(
+                lambda _checked=False, n=nick: self._clear_td_sound(n)
+            )
+            self._td_file_edits[nick] = path_edit
+            grid.addWidget(name, row, 0)
+            grid.addWidget(preview, row, 1, QtCore.Qt.AlignCenter)
+            grid.addWidget(path_edit, row, 2)
+            grid.addWidget(custom_btn, row, 3)
+            grid.addWidget(clear_btn, row, 4)
+            self._refresh_td_sound_row(nick)
+        layout.addWidget(grid_host)
+        return self._settings_scroll(widget)
+
+    def _effective_td_path_for_row(self, nick):
+        custom = _custom_td_sound_path(nick, self._td_sound_files)
+        if custom and os.path.isfile(custom):
+            return custom, custom, ""
+        builtin = _builtin_td_display_path(nick)
+        note = ""
+        if custom:
+            note = f"Custom file not found:\n{custom}\nPlayback uses the built-in clip."
+        return builtin, builtin, note
+
+    def _refresh_td_sound_row(self, nick):
+        edit = self._td_file_edits.get(nick)
+        if edit is None:
+            return
+        shown, tip, missing = self._effective_td_path_for_row(nick)
+        edit.setText(shown)
+        edit.setToolTip(missing or tip or shown)
+
+    def _preview_td_sound(self, nick):
+        parent = self.parent()
+        play = getattr(parent, "_play_td_music", None)
+        if play is None:
+            return
+        path, _tip, _missing = self._effective_td_path_for_row(nick)
+        play(
+            nick,
+            path=path,
+            volume_pct=int(self.td_volume.value()),
+            preview=True,
+        )
+
+    def _choose_td_sound(self, nick):
+        current = _custom_td_sound_path(nick, self._td_sound_files)
+        start = current if current else TD_CLIPS_DIR
+        if os.path.isfile(start):
+            start = os.path.dirname(start)
+        path, _filt = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            f"TD sound for {nick}",
+            start,
+            "Audio (*.mp3 *.wav)",
+        )
+        if not path:
+            return
+        if os.path.splitext(path)[1].lower() not in (".mp3", ".wav"):
+            return
+        self._td_sound_files[nick] = path
+        self._refresh_td_sound_row(nick)
+
+    def _clear_td_sound(self, nick):
+        self._td_sound_files.pop(nick, None)
+        self._refresh_td_sound_row(nick)
 
     def _leaders_mode_combo(self, saved_mode):
         combo = QtWidgets.QComboBox()
@@ -5973,6 +7339,9 @@ class SettingsDialog(TickerChromeDialog):
         def _scope_group(title, prefix):
             box = QtWidgets.QGroupBox(title)
             form = QtWidgets.QFormLayout(box)
+            form.setVerticalSpacing(10)
+            form.setHorizontalSpacing(18)
+            form.setFormAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
             mode = self._leaders_mode_combo(settings.get(f"{prefix}_mode"))
             setattr(self, f"{prefix}_mode", mode)
             form.addRow("Show:", mode)
@@ -6000,8 +7369,7 @@ class SettingsDialog(TickerChromeDialog):
 
         root.addWidget(_scope_group("Weekly leaders", "weekly_leaders"))
         root.addWidget(_scope_group("Season leaders", "season_leaders"))
-        root.addStretch(1)
-        return widget
+        return self._settings_scroll(widget)
 
     def _create_shortcuts_tab(self):
         """Read-only list of keys that work while the ticker is focused."""
@@ -6010,7 +7378,8 @@ class SettingsDialog(TickerChromeDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         note = QtWidgets.QLabel(
             "These keys work while the ticker is the active window. "
-            "Follow Teams are chosen on the General tab."
+            "Follow Teams are chosen on the General tab. "
+            "Big-play alerts for those teams are on General too."
         )
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -6019,7 +7388,7 @@ class SettingsDialog(TickerChromeDialog):
             ("P", "Pause or resume"),
             ("Space", "Pause or resume"),
             ("T", "Start the scroll from the beginning"),
-            ("R", "Replay the last scoring banner"),
+            ("R", "Replay the last scoring banner and TD song"),
             (
                 "F",
                 "Cycle Follow team games and pause. F advances; F/P resumes when done.",
@@ -6048,8 +7417,60 @@ class SettingsDialog(TickerChromeDialog):
         table.horizontalHeader().setStretchLastSection(True)
         table.resizeColumnsToContents()
         table.setColumnWidth(0, 72)
+        table.setWordWrap(True)
+        table.setSizeAdjustPolicy(QtWidgets.QAbstractScrollArea.AdjustToContents)
+        table.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding,
+            QtWidgets.QSizePolicy.Minimum,
+        )
+        table.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self._shortcuts_table = table
+        self._apply_shortcuts_table_height(table)
         layout.addWidget(table)
-        return widget
+        return self._settings_scroll(widget)
+
+    def _apply_shortcuts_table_height(self, table):
+        """Ask for every shortcut row. The page scrolls if the window is shorter."""
+        header = table.horizontalHeader()
+        header_h = header.height()
+        if header_h < 8:
+            header_h = header.sizeHint().height()
+        if header_h < 8:
+            header_h = table.fontMetrics().height() + 16
+        total = header_h + (table.frameWidth() * 2) + 6
+        fallback_row = table.fontMetrics().height() + 14
+        for r in range(table.rowCount()):
+            rh = table.rowHeight(r)
+            hint = table.sizeHintForRow(r)
+            if hint > rh:
+                rh = hint
+            if rh < 8:
+                rh = fallback_row
+            total += rh
+        table.setMinimumHeight(total)
+        return total
+
+    def _fit_shortcuts_table(self):
+        table = self._shortcuts_table
+        if table is None or self._fitting_shortcuts:
+            return
+        width = table.viewport().width()
+        if width < 80:
+            width = table.width()
+        if width < 80:
+            return
+        self._fitting_shortcuts = True
+        try:
+            table.resizeRowsToContents()
+            self._apply_shortcuts_table_height(table)
+            scroll = table.parentWidget()
+            while scroll is not None and not isinstance(scroll, _SettingsPageScroll):
+                scroll = scroll.parentWidget()
+            if scroll is not None:
+                scroll._fit_page()
+        finally:
+            self._fitting_shortcuts = False
 
     def _create_team_colors_tab(self):
         """AFC left / NFC right — Primary / Secondary / Tertiary / Custom per team."""
@@ -6095,7 +7516,7 @@ class SettingsDialog(TickerChromeDialog):
             color_btn = QtWidgets.QPushButton()
             color_btn.setFixedSize(28, 22)
             color_btn.setStyleSheet(
-                f"background-color: {swatch_color}; border: 1px solid #3a6a3a;"
+                f"background-color: {swatch_color}; border: 1px solid #555555;"
             )
             color_btn.setEnabled(init_slot == 3)
             color_btn.clicked.connect(lambda checked, t=team: self.pick_team_color(t))
@@ -6127,8 +7548,6 @@ class SettingsDialog(TickerChromeDialog):
             row.addStretch()
             return row
 
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
         scroll_widget = QtWidgets.QWidget()
         cols = QtWidgets.QGridLayout(scroll_widget)
         cols.setContentsMargins(4, 4, 4, 4)
@@ -6146,15 +7565,15 @@ class SettingsDialog(TickerChromeDialog):
                 grp = QtWidgets.QGroupBox(div_name)
                 form = QtWidgets.QFormLayout(grp)
                 form.setContentsMargins(8, 12, 8, 8)
-                form.setVerticalSpacing(5)
+                form.setVerticalSpacing(8)
                 form.setHorizontalSpacing(8)
+                form.setFormAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
                 for team in teams:
                     form.addRow(f"{team}:", make_color_row(team))
                 cols.addWidget(grp, row_i, col_i)
 
-        scroll.setWidget(scroll_widget)
-        outer.addWidget(scroll)
-        return widget
+        outer.addWidget(scroll_widget)
+        return self._settings_scroll(widget)
 
     def pick_team_color(self, team):
         widgets = self.color_buttons.get(team)
@@ -6170,7 +7589,7 @@ class SettingsDialog(TickerChromeDialog):
             widgets["color"] = hex_color
             widgets["input"].setText(hex_color)
             widgets["button"].setStyleSheet(
-                f"background-color: {hex_color}; border: 1px solid #3a6a3a;"
+                f"background-color: {hex_color}; border: 1px solid #555555;"
             )
 
     def update_team_color_preview(self, team, hex_color):
@@ -6181,7 +7600,7 @@ class SettingsDialog(TickerChromeDialog):
                 if widgets:
                     widgets["color"] = hex_color
                     widgets["button"].setStyleSheet(
-                        f"background-color: {hex_color}; border: 1px solid #3a6a3a;"
+                        f"background-color: {hex_color}; border: 1px solid #555555;"
                     )
             except Exception:
                 pass
@@ -6198,14 +7617,14 @@ class SettingsDialog(TickerChromeDialog):
             color = palette[index] if index < len(palette) else palette[0]
             widgets["color"] = color
             widgets["button"].setStyleSheet(
-                f"background-color: {color}; border: 1px solid #3a6a3a;"
+                f"background-color: {color}; border: 1px solid #555555;"
             )
         else:
             cur = widgets["input"].text()
             if cur.startswith("#") and len(cur) == 7:
                 widgets["color"] = cur
                 widgets["button"].setStyleSheet(
-                    f"background-color: {cur}; border: 1px solid #3a6a3a;"
+                    f"background-color: {cur}; border: 1px solid #555555;"
                 )
 
     def reset_team_colors(self):
@@ -6243,6 +7662,7 @@ class SettingsDialog(TickerChromeDialog):
         proxy_form = QtWidgets.QFormLayout(proxy_group)
         proxy_form.setContentsMargins(10, 12, 10, 10)
         proxy_form.setSpacing(8)
+        proxy_form.setFormAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
 
         self.use_proxy_check = QtWidgets.QCheckBox("Enable Proxy")
         self.use_proxy_check.setChecked(bool(self.settings.get("use_proxy", False)))
@@ -6261,6 +7681,7 @@ class SettingsDialog(TickerChromeDialog):
         cert_form = QtWidgets.QFormLayout(cert_group)
         cert_form.setContentsMargins(10, 12, 10, 10)
         cert_form.setSpacing(8)
+        cert_form.setFormAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
 
         self.use_cert_check = QtWidgets.QCheckBox("Use Certificate File")
         self.use_cert_check.setChecked(bool(self.settings.get("use_cert", False)))
@@ -6279,8 +7700,7 @@ class SettingsDialog(TickerChromeDialog):
         cert_row.addWidget(browse_btn)
         cert_form.addRow("Certificate File:", cert_row)
         layout.addWidget(cert_group)
-        layout.addStretch()
-        return widget
+        return self._settings_scroll(widget)
 
     def browse_cert_file(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -6364,7 +7784,15 @@ class SettingsDialog(TickerChromeDialog):
         s["follow_team"] = follow[0] if follow else ""
         s["follow_alerts_only"] = self.follow_alerts_only.isChecked()
         s["follow_score_toasts"] = self.follow_score_toasts.isChecked()
+        s["big_play_alerts"] = self.big_play_alerts.isChecked()
         s["play_td_music"] = self.play_td_music.isChecked()
+        s["td_music_volume"] = int(self.td_volume.value())
+        s["td_sound_files"] = {
+            nick: path
+            for nick, path in (self._td_sound_files or {}).items()
+            if str(path or "").strip()
+        }
+        _normalize_sound_settings(s)
         s["standings_when_idle"] = self.standings_when_idle.isChecked()
         s["auto_hide_empty"] = self.auto_hide_empty.isChecked()
         _normalize_follow_settings(s)
@@ -6454,6 +7882,31 @@ def _layout_tuple(settings, height, dpr):
         tuple(s.get("follow_teams") or []),
         round(float(dpr), 3),
     )
+
+
+def _merged_card_cache(previous, current, active_ids):
+    """Keep the new cards plus the other pregame rotation (day ↔ clock, spread ↔ O/U).
+
+    Replacing the cache with only this fingerprint threw away that other image,
+    so every 5s flip repainted five pregame cards and stalled the scroll.
+    """
+    merged = dict(current or {})
+    for key, img in (previous or {}).items():
+        if key in merged or img is None:
+            continue
+        if not isinstance(key, tuple) or not key:
+            continue
+        if key[0] == "post":
+            gid = key[1] if len(key) > 1 else None
+        elif key[0] in ("leaders", "standings"):
+            continue
+        else:
+            gid = key[0]
+            if len(key) < 2 or key[1] != "pre":
+                continue
+        if gid in active_ids:
+            merged[key] = img
+    return merged
 
 
 def _slate_fp(
@@ -6577,7 +8030,7 @@ def _render_strip(host, games):
 
 
 class _SlateThread(QtCore.QThread):
-    """Network fetch only. Never paint here — QPainter / scaled / blur stay on GUI."""
+    """Network fetch only. Card pixels are painted by _CardPaintThread."""
 
     result_ready = QtCore.pyqtSignal(object)
 
@@ -6592,7 +8045,7 @@ class _SlateThread(QtCore.QThread):
 
 
 class _FontHost:
-    """Font/settings snapshot for one sliced GUI-thread card rebuild."""
+    """Font/settings snapshot so a card can be painted off the GUI thread."""
 
     _FONT_ATTRS = (
         "main_font", "score_font", "small_font", "small_font_bold",
@@ -6616,6 +8069,99 @@ class _FontHost:
             if px > 0:
                 font.setPixelSize(px)
             setattr(self, name, font)
+
+
+def _rebind_fonts_for_thread(host):
+    """QFont objects are created on this thread before any QPainter uses them."""
+    for name in _FontHost._FONT_ATTRS:
+        src = getattr(host, name, None)
+        if src is None:
+            continue
+        font = QtGui.QFont(src.family())
+        px = src.pixelSize()
+        if px > 0:
+            font.setPixelSize(px)
+        elif src.pointSize() > 0:
+            font.setPointSize(src.pointSize())
+        font.setWeight(src.weight())
+        font.setBold(src.bold())
+        font.setItalic(src.italic())
+        font.setStyleStrategy(src.styleStrategy())
+        setattr(host, name, font)
+
+
+def _host_for_paint_thread(host):
+    clone = _FontHost.__new__(_FontHost)
+    clone.__dict__.update(host.__dict__)
+    clone.settings = dict(host.settings)
+    _rebind_fonts_for_thread(clone)
+    return clone
+
+
+def _render_strip_card(host, kind, game, side, base):
+    """Paint one strip card onto QImages. Safe off the GUI thread."""
+    new_base = None
+    img = None
+    if kind == "post":
+        img = build_postgame_stats_card(host, game, side)
+    elif kind == "leaders":
+        img = build_league_leaders_card(host, game)
+    elif kind == "standings":
+        img = build_standings_card(host, game)
+    elif (
+        game.get("state") in ("in", "post")
+        and not bool(host.settings.get("glow_all"))
+    ):
+        if base is None or base.isNull():
+            base = build_game_card(
+                host, game, host.qb_rotate_index, layer="base",
+            )
+            if base is not None and not base.isNull():
+                new_base = base
+        if base is not None and not base.isNull():
+            img = stamp_live_card(base, host, game, host.qb_rotate_index)
+        else:
+            img = build_game_card(host, game, host.qb_rotate_index)
+    else:
+        img = build_game_card(host, game, host.qb_rotate_index)
+    return img, new_base
+
+
+class _CardPaintThread(QtCore.QThread):
+    """Paint one card onto a QImage. QPainter on QImage is allowed off the GUI thread."""
+
+    result_ready = QtCore.pyqtSignal(object)
+
+    def __init__(self, job):
+        super().__init__()
+        self._job = job
+
+    def run(self):
+        job = self._job
+        time.sleep(0)
+        t0 = time.perf_counter()
+        img = None
+        new_base = None
+        error = None
+        try:
+            host = _host_for_paint_thread(job["host"])
+            img, new_base = _render_strip_card(
+                host, job["kind"], job["game"], job["side"], job.get("base"),
+            )
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+        self.result_ready.emit({
+            "gen": job["gen"],
+            "key": job["key"],
+            "kind": job["kind"],
+            "game": job["game"],
+            "side": job["side"],
+            "bkey": job.get("bkey"),
+            "img": img,
+            "new_base": new_base,
+            "error": error,
+            "ms": (time.perf_counter() - t0) * 1000.0,
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -6814,11 +8360,19 @@ class TickerMirror(QtWidgets.QWidget):
             period = owner._strip_w
             gap = owner._card_gap
             view_w = w
+            pulse_a = _red_zone_pulse_alpha()
+            metas = owner._scroll_entry_meta
             for lap in (0.0, period):
                 x = lap - offset
-                for img, cw in owner._scroll_entries:
+                for i, (img, cw) in enumerate(owner._scroll_entries):
                     if x + cw > 0 and x < view_w:
                         painter.drawImage(QtCore.QRectF(x, 0, cw, h), img)
+                        side = _scroll_pulse_side(metas, i)
+                        if side:
+                            painter.save()
+                            painter.setOpacity(content_alpha * pulse_a)
+                            _stamp_rz_pulse(painter, img, x, 0, cw, h)
+                            painter.restore()
                     x += cw + gap
                     if x >= view_w:
                         break
@@ -6873,6 +8427,8 @@ class NFLTicker(QtWidgets.QWidget):
         self._pending_fetch = False
         self._job_gen = 0
         self._slate_threads = []
+        self._card_threads = []
+        self._card_paint_busy = False
         self._scroll_entries = []  # (QImage, logical width) drawn per frame
         self._loop_marker = None
         self._loop_marker_key = None
@@ -6922,6 +8478,7 @@ class NFLTicker(QtWidgets.QWidget):
         self._alert_phase = "idle"  # idle | in | hold | out
         self._alert_phase_start = 0.0
         self._seen_scoring_ids = set()  # "gameId:playId" already observed
+        self._seen_big_play_ids = set()  # same key; one banner per play
         self._seeded_games = set()  # game_ids whose existing plays were seeded (no flash)
         self._elapsed = QtCore.QElapsedTimer()
         self._elapsed.start()
@@ -6938,6 +8495,8 @@ class NFLTicker(QtWidgets.QWidget):
         self._td_fade_timer.timeout.connect(self._tick_td_music_fade)
         self._td_fade_started = False
         self._td_play_started_ms = 0.0
+        self._td_volume_pct = 100
+        self._td_previewing = False
         self._td_test_index = 0  # next team for A key TD music test
         self._td_test_last_ms = 0.0  # debounce duplicate A key events
         self._td_play_gen = 0
@@ -6958,7 +8517,7 @@ class NFLTicker(QtWidgets.QWidget):
         )
 
         self.ticker_height = int(self.settings.get("ticker_height", 72))
-        plan = resolve_display_plan(self.settings)
+        plan = resolve_display_plan(self.settings, prefer_saved_screen=True)
         if plan:
             self._screen = plan[0][0]
         else:
@@ -7005,6 +8564,10 @@ class NFLTicker(QtWidgets.QWidget):
         self.scroll_timer.setTimerType(QtCore.Qt.PreciseTimer)
 
         self._vblank_scroll_pending = False
+        self._vblank_drops = 0
+        self._vblank_posted_mono = 0.0
+        self._vblank_queue_ms = 0.0
+        self._gui_work_log = []
         self._vblank_fail_reason = ""
         self._vblank_driver = _VBlankDriver(notify_target=self)
         self._vblank_driver.start()
@@ -7031,6 +8594,12 @@ class NFLTicker(QtWidgets.QWidget):
                 f"(summary ~1s; SPIKE when tick dt > 1.5× VBlank; "
                 f"off: omit --debug / SCROLL_DEBUG=False / NFL_TCKR_SCROLL_DEBUG=0)"
             )
+        print(
+            "[TICKER] hitch log on — a gap longer than 2 refreshes prints "
+            "[HITCH] with the GUI work that ran during it "
+            "(card build, paint, appbar, fullscreen check)",
+            flush=True,
+        )
 
         self.update_timer = QtCore.QTimer(self)
         self.update_timer.timeout.connect(self.refresh_games)
@@ -7063,7 +8632,7 @@ class NFLTicker(QtWidgets.QWidget):
             self.refresh_games()
 
         # Extra monitors after fonts/tray exist (mirrors paint with owner fonts).
-        self._apply_display_plan(show_mirrors=False)
+        self._apply_display_plan(show_mirrors=False, prefer_saved_screen=True)
 
     def _destroy_mirrors(self):
         for mirror in list(getattr(self, "_mirrors", []) or []):
@@ -7076,10 +8645,55 @@ class NFLTicker(QtWidgets.QWidget):
                 pass
         self._mirrors = []
 
-    def _apply_display_plan(self, show_mirrors=True):
-        """Place primary + mirrors from display_mode / monitor_indexes."""
+    def _maybe_persist_dock_screen(self, screen, monitor_index=None, prefer_saved_screen=False):
+        """Save the bar's monitor. Do not replace a missing saved screen with a fallback."""
+        if not isinstance(self, NFLTicker) or screen is None:
+            return
+        had = _dock_screen_was_saved(self.settings)
+        saved = _find_saved_dock_screen(self.settings)
+        if prefer_saved_screen and had and saved is None:
+            return
+        if prefer_saved_screen and saved is not None and screen is not saved:
+            return
+        name = (screen.name() or "").strip()
+        geo = _screen_geometry_dict(screen)
+        changed = False
+        if str(self.settings.get("dock_screen_name") or "") != name:
+            self.settings["dock_screen_name"] = name
+            changed = True
+        if self.settings.get("dock_screen_geometry") != geo:
+            self.settings["dock_screen_geometry"] = geo
+            changed = True
+        if (
+            monitor_index is not None
+            and str(self.settings.get("display_mode") or "single") == "single"
+        ):
+            try:
+                current = int(self.settings.get("monitor_index", 0))
+            except (TypeError, ValueError):
+                current = -1
+            if current != int(monitor_index):
+                self.settings["monitor_indexes"] = [int(monitor_index)]
+                self.settings["monitor_index"] = int(monitor_index)
+                changed = True
+        if changed:
+            save_settings(self.settings)
+            print(
+                f"[TICKER] Dock screen saved: {name or '(unnamed)'} "
+                f"{geo['width']}x{geo['height']} @ {geo['x']},{geo['y']}"
+            )
+
+    def _apply_display_plan(self, show_mirrors=True, prefer_saved_screen=False):
+        """Place primary + mirrors from display_mode / monitor_indexes.
+
+        prefer_saved_screen is for startup: dock on the saved monitor when it
+        is still connected. Settings Apply passes False so the checkbox wins,
+        then the chosen screen is saved.
+        """
         _normalize_display_settings(self.settings)
-        plan = resolve_display_plan(self.settings)
+        plan = resolve_display_plan(
+            self.settings, prefer_saved_screen=prefer_saved_screen
+        )
         self._full_ticker_height = int(self.settings.get("ticker_height", 72))
         # Paint height stays full; window height may be the 2px roll-up hit strip.
         self.ticker_height = self._full_ticker_height
@@ -7128,6 +8742,9 @@ class NFLTicker(QtWidgets.QWidget):
             f"[TICKER] Display plan mode={mode} primary={primary_idx} "
             f"monitors=[{labels}] mirrors={len(self._mirrors)}"
         )
+        self._maybe_persist_dock_screen(
+            primary_screen, primary_idx, prefer_saved_screen
+        )
 
         # If already visible (settings Apply), re-dock here. First show still
         # goes through showEvent so leave _appbar_init_done False until then.
@@ -7147,13 +8764,18 @@ class NFLTicker(QtWidgets.QWidget):
             self._appbar_init_done = False
 
     def _repaint_mirrors(self, vsync=False):
+        t0 = time.perf_counter()
+        n = 0
         for mirror in getattr(self, "_mirrors", []) or []:
             if not mirror.isVisible():
                 continue
+            n += 1
             if vsync:
                 mirror.repaint()
             else:
                 mirror.update()
+        if n:
+            self._note_gui_work(f"mirrors×{n}", t0, min_ms=3.0)
 
     def _show_mirrors(self):
         for mirror in getattr(self, "_mirrors", []) or []:
@@ -7323,7 +8945,7 @@ class NFLTicker(QtWidgets.QWidget):
             }
             # Rebuild primary + mirrors from the new display plan (also
             # releases AppBars before re-parking so Apply cannot stack down).
-            self._apply_display_plan(show_mirrors=True)
+            self._apply_display_plan(show_mirrors=True, prefer_saved_screen=False)
             self._init_fonts()
             self.update_timer.setInterval(int(self.settings.get("update_interval", 15)) * 1000)
             self._update_scroll_speed()
@@ -7403,7 +9025,7 @@ class NFLTicker(QtWidgets.QWidget):
         self._publish_strip()
 
     def _request_slate(self, fetch):
-        """Fetch off the UI thread. Card pixels are built on the UI thread."""
+        """Fetch off the UI thread. Card pixels are painted off the UI thread too."""
         if _cli_test:
             fetch = False
         if not fetch:
@@ -7452,6 +9074,7 @@ class NFLTicker(QtWidgets.QWidget):
             pass
         thread.deleteLater()
 
+    @_gui_timed("slate-apply", min_ms=3.0)
     def _on_slate(self, payload):
         """Swap in a strip that was already painted. Scroll keeps using the old one until then."""
         stale = payload.get("gen") != self._job_gen
@@ -7533,13 +9156,22 @@ class NFLTicker(QtWidgets.QWidget):
         self._build_jobs = misses
         self._build_i = 0
         self._build_host = _FontHost(self)
-        # Return to the event loop before the first QPainter so a pending
-        # HighEventPriority VBlank wake can run first.
+        # Painting runs off the GUI thread. A cold pregame card (team-name
+        # glow) was holding this thread for ~100ms and skipping refreshes.
         QtCore.QTimer.singleShot(0, lambda g=gen: self._paint_one_build_card(g))
 
+    def _drop_card_thread(self, thread):
+        try:
+            self._card_threads.remove(thread)
+        except ValueError:
+            pass
+        thread.deleteLater()
+
     def _paint_one_build_card(self, gen):
-        """Paint exactly one missed card, install it, then yield to the event loop."""
+        """Start one card paint off the GUI thread, then return to the scroll clock."""
         if gen != self._build_gen:
+            return
+        if self._card_paint_busy:
             return
         jobs = self._build_jobs
         i = self._build_i
@@ -7548,52 +9180,77 @@ class NFLTicker(QtWidgets.QWidget):
             return
         key, kind, game, side = jobs[i]
         host = self._build_host or self
-        try:
-            if kind == "post":
-                img = build_postgame_stats_card(host, game, side)
-            elif kind == "leaders":
-                img = build_league_leaders_card(host, game)
-            elif kind == "standings":
-                img = build_standings_card(host, game)
-            elif (
-                game.get("state") in ("in", "post")
-                and not bool(self.settings.get("glow_all"))
-            ):
-                # Logos and names (including team-name glow) stay on a cached
-                # base. Live ticks stamp the clock, down, play, score,
-                # timeouts, and possession icon. Finals stamp the passer line
-                # when it rotates. Glow-all is skipped: that halo is also
-                # drawn on the scores and the center text, and it spills
-                # outside the slots this stamp clears.
-                bkey = _game_base_key(
-                    game, host.qb_rotate_index, self.settings,
+        base = None
+        bkey = None
+        if (
+            kind == "game"
+            and game.get("state") in ("in", "post")
+            and not bool(self.settings.get("glow_all"))
+        ):
+            bkey = _game_base_key(game, host.qb_rotate_index, self.settings)
+            cached = self._card_base_cache.get(bkey)
+            if cached is not None and not cached.isNull():
+                base = cached.copy()
+        self._card_paint_busy = True
+        thread = _CardPaintThread({
+            "gen": gen,
+            "key": key,
+            "kind": kind,
+            "game": game,
+            "side": side,
+            "host": host,
+            "base": base,
+            "bkey": bkey,
+        })
+        self._card_threads.append(thread)
+        thread.result_ready.connect(
+            self._on_card_painted, QtCore.Qt.QueuedConnection,
+        )
+        thread.finished.connect(lambda t=thread: self._drop_card_thread(t))
+        thread.start()
+
+    def _on_card_painted(self, payload):
+        """Install one finished card, then queue the next. Scroll never waited on it."""
+        self._card_paint_busy = False
+        gen = payload.get("gen")
+        if gen != self._build_gen:
+            if self._build_jobs and self._build_i < len(self._build_jobs):
+                QtCore.QTimer.singleShot(
+                    0, lambda g=self._build_gen: self._paint_one_build_card(g),
                 )
-                base = self._card_base_cache.get(bkey)
-                if base is None:
-                    base = build_game_card(
-                        host, game, host.qb_rotate_index, layer="base",
-                    )
-                    if base is not None and not base.isNull():
-                        self._card_base_cache[bkey] = base
-                if base is not None and not base.isNull():
-                    img = stamp_live_card(
-                        base, host, game, host.qb_rotate_index,
-                    )
-                else:
-                    img = build_game_card(host, game, host.qb_rotate_index)
-            else:
-                img = build_game_card(host, game, host.qb_rotate_index)
-            if img is not None and not img.isNull():
-                self._build_cache[key] = img
-        except Exception as e:
+            return
+        game = payload.get("game") or {}
+        kind = payload.get("kind")
+        side = payload.get("side")
+        if payload.get("error"):
             label = (
                 game.get("title")
                 if kind in ("leaders", "standings")
                 else game.get("game_id")
             )
-            print(f"[CARD] {label}: {e}")
-        self._build_i = i + 1
-        done = self._build_i >= len(jobs)
+            print(f"[CARD] {label}: {payload.get('error')}")
+        else:
+            img = payload.get("img")
+            if img is not None and not img.isNull():
+                self._build_cache[payload.get("key")] = img
+            new_base = payload.get("new_base")
+            bkey = payload.get("bkey")
+            if bkey is not None and new_base is not None and not new_base.isNull():
+                self._card_base_cache[bkey] = new_base
+            ms = float(payload.get("ms") or 0.0)
+            if ms >= 40.0:
+                if kind == "game":
+                    work = (
+                        f"{game.get('away_abbr', '')}@{game.get('home_abbr', '')} "
+                        f"{game.get('state', '')}"
+                    )
+                elif kind == "post":
+                    work = f"post-{side}"
+                else:
+                    work = str(kind or "card")
+                _dbg(f"card off-thread {work.strip()} {ms:.0f}ms")
+        self._build_i += 1
+        done = self._build_i >= len(self._build_jobs)
         self._install_scroll_cards(
             self._cards_for_build_install(),
             dict(self._build_cache),
@@ -7601,7 +9258,6 @@ class NFLTicker(QtWidgets.QWidget):
             complete=done,
         )
         if not done:
-            # Normal-priority timer: VBlank HighEventPriority wakes run first.
             QtCore.QTimer.singleShot(0, lambda g=gen: self._paint_one_build_card(g))
         else:
             self._finish_card_build(gen)
@@ -7660,12 +9316,14 @@ class NFLTicker(QtWidgets.QWidget):
         self._scroll_entries = entries
         self._strip_w = float(sum(w for _img, w in entries) + len(entries) * gap)
         self._scroll_entry_teams = [()] * len(entries)
+        self._scroll_entry_meta = [None] * len(entries)
         if not self._intro_hold and not self._scroll_primed:
             self._prime_scroll_from_right()
         self.update()
 
     def _install_scroll_cards(self, cards, cache, fp, card_widths=None, complete=True):
         """Pointer-swap finished card images. No paint / scale / blur / compose."""
+        work_t0 = time.perf_counter()
         h = int(self.ticker_height)
         space_pct = max(0, min(200, int(self.settings.get("game_spacing_percent", 100))))
         gap = max(29, int(round(h * 1.80 * (space_pct / 100.0))))
@@ -7685,7 +9343,22 @@ class NFLTicker(QtWidgets.QWidget):
             return
         period = float(sum(w for _img, w in entries) + len(entries) * gap)
         old_period = self._strip_w
-        self._card_cache = cache
+        if (
+            old_period > 0
+            and abs(old_period - period) > 1.0
+            and self._scroll_primed
+            and not self._intro_hold
+        ):
+            print(
+                f"[HITCH] strip width {old_period:.0f}→{period:.0f}px "
+                f"(scroll position rebased on card swap)",
+                flush=True,
+            )
+        self._card_cache = _merged_card_cache(
+            getattr(self, "_card_cache", None),
+            cache,
+            {g.get("game_id") for g in (self.games or [])},
+        )
         self._scroll_entries = entries
         self._card_gap = gap
         self._strip_w = period
@@ -7711,6 +9384,7 @@ class NFLTicker(QtWidgets.QWidget):
         self.update()
         if complete:
             self._maybe_auto_hide_empty()
+        self._note_gui_work("install-cards", work_t0, min_ms=3.0)
 
     def _job_team_nicks(self, kind, game, side):
         if kind in ("leaders", "standings"):
@@ -7743,10 +9417,16 @@ class NFLTicker(QtWidgets.QWidget):
         use = jobs if card_n == len(jobs) else jobs[:card_n]
         for _key, kind, game, side in use:
             tags.append(self._job_team_nicks(kind, game, side))
+            pulse = ""
+            if kind == "game":
+                chrome = _red_zone_chrome(game)
+                if chrome and chrome.get("pulse"):
+                    pulse = chrome.get("side") or ""
             metas.append(
                 {
                     "kind": kind,
                     "game_id": self._job_game_id(kind, game, side),
+                    "rz_pulse": pulse if pulse in ("away", "home") else "",
                 }
             )
         while len(tags) < len(self._scroll_entries):
@@ -7899,12 +9579,14 @@ class NFLTicker(QtWidgets.QWidget):
             if not gid:
                 continue
             plays = g.get("scoring_plays") or []
+            drive_plays = g.get("drive_plays") or []
             # Seed on first sight so historical/finals don't spam on startup
             if gid not in self._seeded_games:
                 for p in plays:
                     pid = p.get("id")
                     if pid:
                         self._seen_scoring_ids.add(f"{gid}:{pid}")
+                self._mark_big_play_ids(gid, drive_plays)
                 self._seeded_games.add(gid)
                 continue
             # Only flash new plays while game is live (not pre; not replaying finals load)
@@ -7913,6 +9595,7 @@ class NFLTicker(QtWidgets.QWidget):
                     pid = p.get("id")
                     if pid:
                         self._seen_scoring_ids.add(f"{gid}:{pid}")
+                self._mark_big_play_ids(gid, drive_plays)
                 continue
             for p in plays:
                 pid = p.get("id")
@@ -7931,6 +9614,10 @@ class NFLTicker(QtWidgets.QWidget):
                 nick = get_team_nickname(team_full) or p.get("team_abbr") or "TEAM"
                 is_follow = nick.lower() in follow_set
                 if follow_only and not is_follow:
+                    if _is_touchdown_play(p):
+                        _dbg(
+                            f"SCORE FLASH skipped (follow only): {nick} ({key})"
+                        )
                     continue
                 headline = format_scoring_alert_headline(p, nick)
                 detail = format_scoring_alert_message(p, nick)
@@ -7942,6 +9629,7 @@ class NFLTicker(QtWidgets.QWidget):
                     "team_color": color,
                     "game_id": gid,
                     "play_id": pid,
+                    "td_nick": nick if _is_touchdown_play(p) else "",
                 })
                 _dbg(f"SCORE FLASH queued: {headline} → {detail} ({key})")
                 if toast_on and is_follow:
@@ -7951,8 +9639,47 @@ class NFLTicker(QtWidgets.QWidget):
                     and _is_touchdown_play(p)
                 ):
                     self._play_td_music(nick)
+            scoring_ids = {str(p.get("id")) for p in plays if p.get("id")}
+            self._consider_big_plays(g, drive_plays, follow_set, scoring_ids)
         if self._current_alert is None and self._alert_queue:
             self._start_next_alert()
+
+    def _mark_big_play_ids(self, gid, drive_plays):
+        for play in drive_plays or []:
+            pid = play.get("id")
+            if pid:
+                self._seen_big_play_ids.add(f"{gid}:{pid}")
+
+    def _consider_big_plays(self, game, drive_plays, follow_set, scoring_ids):
+        """Queue one scoring-style banner per new big play. No TD song."""
+        gid = str(game.get("game_id") or "")
+        alerts_on = bool(self.settings.get("big_play_alerts", True))
+        for play in drive_plays or []:
+            pid = str(play.get("id") or "")
+            if not pid:
+                continue
+            key = f"{gid}:{pid}"
+            if key in self._seen_big_play_ids:
+                continue
+            self._seen_big_play_ids.add(key)
+            if not alerts_on or not follow_set:
+                continue
+            classified = _classify_big_play(game, play, follow_set, scoring_ids)
+            if not classified:
+                continue
+            nick, headline, detail = classified
+            full = _full_name_for_nick(game, nick)
+            self._alert_queue.append({
+                "headline": headline,
+                "detail": detail,
+                "text": detail,
+                "team_color": get_team_color(full, self.settings),
+                "game_id": gid,
+                "play_id": pid,
+                "td_nick": "",
+                "replayable": False,
+            })
+            _dbg(f"BIG PLAY queued: {headline} → {detail} ({key})")
 
     def _ensure_td_player(self):
         """Qt media player for per-team TD clips."""
@@ -7972,16 +9699,29 @@ class NFLTicker(QtWidgets.QWidget):
             return
         print(f"[NFL-TCKR] TD music error: {player.errorString()}")
 
-    def _play_td_music(self, nick):
-        """Play ~8s of that team's clip from audio/td/; fade from 7s–8s."""
-        path = _td_music_clip_path(nick)
+    def _play_td_music(self, nick, path=None, volume_pct=None, preview=False):
+        """Play ~8s of the team's clip; fade from 7s–8s. Preview skips the banner."""
+        self._stop_td_music()
+        self._td_previewing = bool(preview)
+        if path is None:
+            path = _resolve_td_music_path(nick, self.settings)
+        if volume_pct is None:
+            volume_pct = _td_music_volume_pct(self.settings)
+        try:
+            volume_pct = max(0, min(100, int(volume_pct)))
+        except (TypeError, ValueError):
+            volume_pct = 100
+        self._td_volume_pct = volume_pct
         if not path or not os.path.isfile(path):
             print(f"[NFL-TCKR] no TD clip for {nick} under {TD_CLIPS_DIR}")
+            self._td_previewing = False
             return
-        self._stop_td_music()
         self._td_fade_started = False
         self._td_play_gen = int(getattr(self, "_td_play_gen", 0) or 0) + 1
-        print(f"[NFL-TCKR] TD music: {nick} ← {os.path.basename(path)}")
+        print(
+            f"[NFL-TCKR] TD music: {nick} ← {os.path.basename(path)} "
+            f"vol={volume_pct}"
+        )
         if sys.platform == "win32" and self._play_td_music_mci(path):
             return
         self._play_td_music_qt(path)
@@ -7997,15 +9737,22 @@ class NFLTicker(QtWidgets.QWidget):
         path = os.path.normpath(path)
         _mci_send(f"close {_TD_MCI_ALIAS} wait", quiet_errors={263})
         self._td_mci_open = False
-        err, _ = _mci_send(
-            f'open "{path}" type mpegvideo alias {_TD_MCI_ALIAS} wait'
-        )
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".wav":
+            err, _ = _mci_send(
+                f'open "{path}" type waveaudio alias {_TD_MCI_ALIAS} wait'
+            )
+        else:
+            err, _ = _mci_send(
+                f'open "{path}" type mpegvideo alias {_TD_MCI_ALIAS} wait'
+            )
         if err:
             err, _ = _mci_send(f'open "{path}" alias {_TD_MCI_ALIAS} wait')
         if err:
             return False
         _mci_send(f"set {_TD_MCI_ALIAS} time format milliseconds wait")
-        _mci_send(f"setaudio {_TD_MCI_ALIAS} volume to 1000")
+        base = max(0, min(1000, int(getattr(self, "_td_volume_pct", 100)) * 10))
+        _mci_send(f"setaudio {_TD_MCI_ALIAS} volume to {base}")
         # No hard ``to`` cutoff — fade timer owns the 7–8s ramp and stop.
         err, _ = _mci_send(f"play {_TD_MCI_ALIAS}")
         if err:
@@ -8030,7 +9777,7 @@ class NFLTicker(QtWidgets.QWidget):
             player.stop()
         except Exception:
             pass
-        player.setVolume(100)
+        player.setVolume(max(0, min(100, int(getattr(self, "_td_volume_pct", 100)))))
         player.setMedia(QMediaContent(QtCore.QUrl.fromLocalFile(path)))
         player.play()
         self._td_play_started_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
@@ -8073,19 +9820,27 @@ class NFLTicker(QtWidgets.QWidget):
         remain = max(0.0, TD_MUSIC_MS - elapsed)
         frac = remain / float(TD_MUSIC_FADE_MS)
         self._td_fade_started = True
+        base = max(0, min(100, int(getattr(self, "_td_volume_pct", 100))))
         if getattr(self, "_td_using_mci", False):
-            vol = int(round(1000.0 * frac))
+            vol = int(round(base * 10.0 * frac))
             _mci_send(f"setaudio {_TD_MCI_ALIAS} volume to {max(0, min(1000, vol))}")
             return
         player = self._td_player
         if player is None:
             self._td_fade_timer.stop()
             return
-        player.setVolume(max(0, min(100, int(round(100.0 * frac)))))
+        player.setVolume(max(0, min(100, int(round(base * frac)))))
+
+    def _stop_td_preview(self):
+        """Stop a settings preview without cutting off a real touchdown clip."""
+        if not getattr(self, "_td_previewing", False):
+            return
+        self._stop_td_music()
 
     def _stop_td_music(self, stop_only=False):
         self._td_fade_timer.stop()
         self._td_fade_started = False
+        self._td_previewing = False
         if getattr(self, "_td_using_mci", False) or getattr(self, "_td_mci_open", False):
             _mci_send(f"stop {_TD_MCI_ALIAS} wait", quiet_errors={263})
             _mci_send(f"close {_TD_MCI_ALIAS} wait", quiet_errors={263})
@@ -8124,7 +9879,8 @@ class NFLTicker(QtWidgets.QWidget):
         if not self._alert_queue:
             return
         self._current_alert = self._alert_queue.pop(0)
-        self._last_scoring_alert = dict(self._current_alert)
+        if self._current_alert.get("replayable", True):
+            self._last_scoring_alert = dict(self._current_alert)
         self._alert_phase = "in"
         self._alert_phase_start = self._elapsed.nsecsElapsed() / 1_000_000.0
         self._alert_timer.start(self._scroll_timer_interval_ms)
@@ -8135,21 +9891,31 @@ class NFLTicker(QtWidgets.QWidget):
         )
         self.update()
 
-    def _tick_alert(self):
+    def _advance_alert_phase(self, now_ms):
+        """Step the scoring banner. Returns False once the banner has finished."""
         if self._current_alert is None:
-            self._alert_timer.stop()
-            return
-        now = self._elapsed.nsecsElapsed() / 1_000_000.0
-        elapsed = now - self._alert_phase_start
+            return False
+        elapsed = now_ms - self._alert_phase_start
         hold_ms = float(self.settings.get("scoring_alert_duration_ms", SCORE_ALERT_HOLD_MS))
         if self._alert_phase == "in" and elapsed >= SCORE_ALERT_IN_MS:
             self._alert_phase = "hold"
-            self._alert_phase_start = now
+            self._alert_phase_start = now_ms
         elif self._alert_phase == "hold" and elapsed >= hold_ms:
             self._alert_phase = "out"
-            self._alert_phase_start = now
+            self._alert_phase_start = now_ms
         elif self._alert_phase == "out" and elapsed >= SCORE_ALERT_OUT_MS:
             self._finish_alert()
+            return False
+        return self._current_alert is not None
+
+    def _tick_alert(self):
+        # The scroll clock paints the sweep. This timer is only a fallback
+        # when neither VBlank nor the scroll timer is running.
+        vblank = hasattr(self, "_vblank_driver") and self._vblank_driver.isRunning()
+        if vblank or self.scroll_timer.isActive():
+            return
+        now_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
+        if not self._advance_alert_phase(now_ms):
             return
         self.update()
         self._repaint_mirrors(vsync=False)
@@ -8315,6 +10081,10 @@ class NFLTicker(QtWidgets.QWidget):
         if event.type() == _GUI_WAKE_EVENT_TYPE:
             code = getattr(event, "code", 0)
             if code == _GUI_WAKE_SCROLL:
+                posted = float(getattr(self, "_vblank_posted_mono", 0.0) or 0.0)
+                self._vblank_queue_ms = (
+                    (time.perf_counter() - posted) * 1000.0 if posted > 0 else 0.0
+                )
                 self._vblank_scroll_pending = False
                 self._tick_scroll(_vsync=True)
             elif code == _GUI_WAKE_VBLANK_FAIL:
@@ -8336,6 +10106,67 @@ class NFLTicker(QtWidgets.QWidget):
     def _rebuild_cards(self):
         """Schedule a sliced GUI-thread card rebuild (one card per event-loop turn)."""
         self._request_slate(False)
+
+    def _note_gui_work(self, name, started, min_ms=3.0):
+        """Remember a GUI-thread chunk that might have stalled the scroll."""
+        dur = (time.perf_counter() - started) * 1000.0
+        if dur < min_ms:
+            return dur
+        log = getattr(self, "_gui_work_log", None)
+        if log is None:
+            log = []
+            self._gui_work_log = log
+        log.append((time.perf_counter(), str(name), dur))
+        if len(log) > 48:
+            del log[:-48]
+        return dur
+
+    def _report_scroll_hitch(self, tick_dt, dx, paused, reason, vsync):
+        """Print when a scroll frame arrives late, and name the work in the gap.
+
+        VBlank advances a fixed step and drops wakes the GUI has not consumed,
+        so a stall looks like a pause rather than a jump. queue is how long
+        the wake sat before this tick: large queue means the GUI was busy,
+        a tiny queue with a large gap means DwmFlush itself was late.
+        """
+        drops = int(getattr(self, "_vblank_drops", 0) or 0)
+        self._vblank_drops = 0
+        if tick_dt is None or self._intro_hold:
+            return
+        period = float(getattr(self, "_vblank_period_ms", 0) or 16.7)
+        if tick_dt < max(28.0, period * 2.0):
+            return
+        now = time.perf_counter()
+        window = tick_dt / 1000.0 + 0.008
+        items = [
+            f"{name} {dur:.1f}ms"
+            for ts, name, dur in (self._gui_work_log or [])
+            if now - ts <= window
+        ]
+        queue = float(getattr(self, "_vblank_queue_ms", 0.0) or 0.0) if vsync else 0.0
+        if items:
+            why = "; ".join(items)
+        elif queue >= 8.0:
+            why = "GUI busy, no tagged work in the gap"
+        elif vsync:
+            why = "VBlank late (DwmFlush gap, GUI idle)"
+        else:
+            why = "QTimer late, no tagged work in the gap"
+        if paused:
+            why = f"paused:{reason}; {why}"
+        clock = "VBlank" if vsync else "QTimer"
+        print(
+            f"[HITCH] gap={tick_dt:.1f}ms ({tick_dt / period:.1f}× {period:.1f}ms) "
+            f"clock={clock} queue={queue:.1f}ms drops={drops} "
+            f"dx={dx:.2f}px offset={self.scroll_offset:.0f} | {why}",
+            flush=True,
+        )
+
+    def _finish_paint_profile(self, paint_t0, paint_dt):
+        cost = (time.perf_counter() - paint_t0) * 1000.0
+        self._note_gui_work("paint", paint_t0, min_ms=3.0)
+        if _NFL_SCROLL_DEBUG:
+            self._scroll_dbg_note_paint(paint_dt, cost)
 
     def _scroll_dbg_note_tick(self, tick_dt_ms, dx_px, paused, reason=""):
         """Accumulate timer-tick samples; emit SPIKE + ~1s summary."""
@@ -8451,56 +10282,75 @@ class NFLTicker(QtWidgets.QWidget):
         """Advance one frame. VBlank: fixed px/refresh + sync repaint (no catch-up)."""
         now_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
         tick_dt = (now_ms - self._last_frame_ms) if self._last_frame_ms > 0 else None
-        if self._intro_hold:
+        dx = 0.0
+        hitch_paused = True
+        hitch_reason = "intro"
+        try:
+            if self._current_alert is not None:
+                # Paint the sweep on this refresh. update() was missing the
+                # frame, so the banner never appeared to animate.
+                self._advance_alert_phase(now_ms)
+                hitch_reason = "alert"
+                self._last_frame_ms = now_ms
+                self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason="alert")
+                if self._current_alert is not None:
+                    if _vsync:
+                        self.repaint()
+                    else:
+                        self.update()
+                    self._repaint_mirrors(vsync=_vsync)
+                return
+            if self._intro_hold:
+                self._last_frame_ms = now_ms
+                self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason="intro")
+                if _vsync:
+                    self.repaint()
+                else:
+                    self.update()
+                self._repaint_mirrors(vsync=_vsync)
+                return
+            if not self._scroll_primed:
+                self._prime_scroll_from_right()
+            if self.paused or not self._scroll_entries or self._strip_w <= 0:
+                hitch_reason = "hover/space" if self.paused else "no-strip"
+                self._last_frame_ms = now_ms
+                self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason=hitch_reason)
+                self._repaint_mirrors(vsync=_vsync)
+                return
+
+            hitch_paused = False
+            hitch_reason = ""
+            if _vsync:
+                # Missed VBlanks skipped (no multi-step catch-up jump). A late
+                # tick therefore pauses the strip; [HITCH] names the cause.
+                dx = self._scroll_step_px if self._scroll_step_px > 0 else 0.0
+            else:
+                # QTimer fallback: wall-clock dt so short timer intervals keep speed
+                if self._last_frame_ms > 0 and tick_dt is not None:
+                    dt = min(tick_dt, 100.0)
+                    dx = self._scroll_speed_px_per_ms * dt
+                else:
+                    dx = self._scroll_step_px if self._scroll_step_px > 0 else 0.0
+
+            self.scroll_offset += dx
+            while self.scroll_offset >= self._strip_w:
+                self.scroll_offset -= self._strip_w
             self._last_frame_ms = now_ms
-            self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason="intro")
+            self._scroll_dbg_note_tick(tick_dt, dx, paused=False)
+            # VBlank: paint NOW so the backing store is ready before the next
+            # compositor deadline. update() is low-priority and used to land late.
             if _vsync:
                 self.repaint()
             else:
                 self.update()
             self._repaint_mirrors(vsync=_vsync)
-            return
-        if not self._scroll_primed:
-            self._prime_scroll_from_right()
-        if self._current_alert is not None:
-            # Freeze scroll while scoring flash plays; don't accumulate catch-up
-            self._last_frame_ms = now_ms
-            self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason="alert")
-            self._repaint_mirrors(vsync=_vsync)
-            return
-        if self.paused or not self._scroll_entries or self._strip_w <= 0:
-            self._last_frame_ms = now_ms
-            reason = "hover/space" if self.paused else "no-strip"
-            self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason=reason)
-            self._repaint_mirrors(vsync=_vsync)
-            return
-
-        if _vsync:
-            # Missed VBlanks skipped (no multi-step catch-up jump)
-            dx = self._scroll_step_px if self._scroll_step_px > 0 else 0.0
-        else:
-            # QTimer fallback: wall-clock dt so short timer intervals keep speed
-            if self._last_frame_ms > 0 and tick_dt is not None:
-                dt = min(tick_dt, 100.0)
-                dx = self._scroll_speed_px_per_ms * dt
-            else:
-                dx = self._scroll_step_px if self._scroll_step_px > 0 else 0.0
-
-        self.scroll_offset += dx
-        while self.scroll_offset >= self._strip_w:
-            self.scroll_offset -= self._strip_w
-        self._last_frame_ms = now_ms
-        self._scroll_dbg_note_tick(tick_dt, dx, paused=False)
-        # VBlank: paint NOW so the backing store is ready before the next
-        # compositor deadline. update() is low-priority and used to land late.
-        if _vsync:
-            self.repaint()
-        else:
-            self.update()
-        self._repaint_mirrors(vsync=_vsync)
+        finally:
+            self._report_scroll_hitch(
+                tick_dt, dx, hitch_paused, hitch_reason, _vsync,
+            )
 
     def paintEvent(self, event):
-        _paint_t0 = time.perf_counter() if _NFL_SCROLL_DEBUG else 0.0
+        _paint_t0 = time.perf_counter()
         paint_dt = None
         if _NFL_SCROLL_DEBUG:
             now_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
@@ -8516,9 +10366,7 @@ class NFLTicker(QtWidgets.QWidget):
             painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
             painter.fillRect(self.rect(), QtCore.Qt.transparent)
             painter.end()
-            if _NFL_SCROLL_DEBUG:
-                cost = (time.perf_counter() - _paint_t0) * 1000.0
-                self._scroll_dbg_note_paint(paint_dt, cost)
+            self._finish_paint_profile(_paint_t0, paint_dt)
             return
 
         # Scoring alert overlays the whole bar
@@ -8527,9 +10375,7 @@ class NFLTicker(QtWidgets.QWidget):
             phase_elapsed = now - self._alert_phase_start
             self._render_scoring_alert(painter, self._alert_phase, phase_elapsed)
             painter.end()
-            if _NFL_SCROLL_DEBUG:
-                cost = (time.perf_counter() - _paint_t0) * 1000.0
-                self._scroll_dbg_note_paint(paint_dt, cost)
+            self._finish_paint_profile(_paint_t0, paint_dt)
             return
 
         # Cached LED / solid background (avoid per-frame line loops)
@@ -8555,9 +10401,7 @@ class NFLTicker(QtWidgets.QWidget):
         if self._intro_hold:
             self._draw_intro_title(painter, w, h)
             painter.end()
-            if _NFL_SCROLL_DEBUG:
-                cost = (time.perf_counter() - _paint_t0) * 1000.0
-                self._scroll_dbg_note_paint(paint_dt, cost)
+            self._finish_paint_profile(_paint_t0, paint_dt)
             return
 
         # Scroll content (scores/logos/names) — content_opacity like MLB-TCKR
@@ -8571,11 +10415,19 @@ class NFLTicker(QtWidgets.QWidget):
             period = self._strip_w
             gap = self._card_gap
             view_w = w
+            pulse_a = _red_zone_pulse_alpha()
+            metas = self._scroll_entry_meta
             for lap in (0.0, period):
                 x = lap - offset
-                for img, cw in self._scroll_entries:
+                for i, (img, cw) in enumerate(self._scroll_entries):
                     if x + cw > 0 and x < view_w:
                         painter.drawImage(QtCore.QRectF(x, 0, cw, h), img)
+                        side = _scroll_pulse_side(metas, i)
+                        if side:
+                            painter.save()
+                            painter.setOpacity(content_alpha * pulse_a)
+                            _stamp_rz_pulse(painter, img, x, 0, cw, h)
+                            painter.restore()
                     x += cw + gap
                     if x >= view_w:
                         break
@@ -8584,9 +10436,7 @@ class NFLTicker(QtWidgets.QWidget):
             painter.setOpacity(1.0)
 
         painter.end()
-        if _NFL_SCROLL_DEBUG:
-            cost = (time.perf_counter() - _paint_t0) * 1000.0
-            self._scroll_dbg_note_paint(paint_dt, cost)
+        self._finish_paint_profile(_paint_t0, paint_dt)
 
     def _reset_ticker_scroll(self):
         """Start the strip over, first card just off the right edge."""
@@ -8600,7 +10450,7 @@ class NFLTicker(QtWidgets.QWidget):
         self._repaint_mirrors(vsync=False)
 
     def _replay_last_scoring_alert(self):
-        """Play the most recent scoring banner again from the sweep-in."""
+        """Play the most recent scoring banner again, and the TD clip when enabled."""
         last = getattr(self, "_last_scoring_alert", None)
         if not last:
             return
@@ -8609,6 +10459,9 @@ class NFLTicker(QtWidgets.QWidget):
         self._alert_phase_start = self._elapsed.nsecsElapsed() / 1_000_000.0
         if not self._alert_timer.isActive():
             self._alert_timer.start(self._scroll_timer_interval_ms)
+        nick = (last.get("td_nick") or "").strip()
+        if nick and bool(self.settings.get("play_td_music", False)):
+            self._play_td_music(nick)
         self.update()
         self._repaint_mirrors(vsync=False)
 
@@ -9341,6 +11194,7 @@ class NFLTicker(QtWidgets.QWidget):
             return None
         return int(wr.bottom)
 
+    @_gui_timed("appbar-geometry", min_ms=3.0)
     def _refresh_appbar_geometry(self, notify_work_area=False, reason=""):
         if sys.platform != "win32":
             return
@@ -9599,6 +11453,9 @@ class NFLTicker(QtWidgets.QWidget):
         )
         self._refresh_appbar_geometry(notify_work_area=True, reason="register")
         self._schedule_workarea_rebroadcasts()
+        remember = getattr(self, "_maybe_persist_dock_screen", None)
+        if remember is not None:
+            remember(screen, None, True)
 
     def remove_appbar(self):
         """Unregister AppBar and release reserved desktop space."""
@@ -9652,12 +11509,18 @@ class NFLTicker(QtWidgets.QWidget):
         except Exception as e:
             print(f"[AppBar] Warning: ABM_REMOVE failed: {e}")
 
+    @_gui_timed("fullscreen-check", min_ms=3.0)
     def _check_fullscreen(self):
         """Hide ticker (opacity 0) when a fullscreen app owns our monitor."""
         if sys.platform != "win32":
             return
         self._check_sister_appbar_layout()
-        self._sync_appbar_below_top_docks()
+        # EnumWindows inside the app-bar sync can take 60ms and skip several
+        # refreshes. The 2s fullscreen poll does not need that every pass.
+        now = time.monotonic()
+        if now - float(getattr(self, "_appbar_sync_at", 0.0) or 0.0) >= 15.0:
+            self._appbar_sync_at = now
+            self._sync_appbar_below_top_docks()
         try:
             user32 = ctypes.windll.user32
             fg_hwnd = user32.GetForegroundWindow()

@@ -1,6 +1,26 @@
 NFL-TCKR CHANGELOG
 ==================
 
+0.1.72 — 2026-11-29
+-------------------
+- Live cards: inside the opponent's 20 the situation line turns red and reads
+  RED ZONE (GOAL LINE inside the 5). A short red bar sits between the record
+  and the offense name — steady from the 20 through the 11, pulsing inside
+  the 10.
+- General: big-play alerts for Follow teams (on by default). One banner and
+  no TD song for a turnover, a 4th-down snap, or a non-scoring gain of 20+
+  yards. Scoring plays are not bannered twice.
+- Settings → Sounds: Play Team's TD Music moved off General, a volume slider,
+  all 32 teams with preview, and a custom mp3/wav (or clear back to the
+  built-in clip).
+- The ticker remembers which monitor it is docked on and restores that screen
+  next launch.
+- Settings: Segoe UI, white text, rows keep their spacing, and the page
+  scrolls when the window is short. The Shortcuts list shows every row when
+  there is room.
+- About: Segoe UI body, Ozone only on the NFL-TCKR title, no scrollbars.
+  Link is https://krypdoh.github.io/NFL-TCKR.
+
 0.1.70 — 2026-11-28
 -------------------
 - TD music clips play for 8 seconds, fading out from 7s–8s.
