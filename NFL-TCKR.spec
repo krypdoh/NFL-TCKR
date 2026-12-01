@@ -103,6 +103,20 @@ if os.path.isfile(_timestamps):
 else:
     print(f"[SPEC] WARNING: audio/timestamps.txt not found")
 
+_app_ico = os.path.join(_spec_dir, "NFL-TCKR-icon.ico")
+if os.path.isfile(_app_ico):
+    _datas.append((os.path.abspath(_app_ico), "."))
+    print(f"[SPEC] Bundling app icon: NFL-TCKR-icon.ico")
+else:
+    print(f"[SPEC] WARNING: NFL-TCKR-icon.ico not found at {_app_ico}")
+    _app_ico = None
+_app_jpg = os.path.join(_spec_dir, "NFL-TCKR-icon.jpg")
+if os.path.isfile(_app_jpg):
+    _datas.append((os.path.abspath(_app_jpg), "."))
+    print(f"[SPEC] Bundling tray/window icon: NFL-TCKR-icon.jpg")
+else:
+    print(f"[SPEC] WARNING: NFL-TCKR-icon.jpg not found at {_app_jpg}")
+
 try:
     import certifi
     _datas.append((certifi.where(), "certifi"))
@@ -217,6 +231,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     version="version-nfl-tckr.txt",
+    icon=_app_ico if _app_ico else None,
     uac_admin=False,
     uac_uiaccess=False,
 )

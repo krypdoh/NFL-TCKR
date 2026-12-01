@@ -1,6 +1,27 @@
 NFL-TCKR CHANGELOG
 ==================
 
+0.1.73 — 2026-11-30
+-------------------
+- Scoring alert hitch: pre-rasterize banner fill/vignette/gold text once per
+  size (same look), defer live-card / slate rebuilds while the flash is up,
+  and quiet [HITCH] spam for paused:alert frames (severe stalls only, throttled).
+- Live strip rebuilds: paint cards with a short gap between starts; swap the
+  strip once when the rebuild finishes (not after every card) so width wobble
+  does not hitch scroll; skip strip installs entirely during a scoring alert.
+- Branded app icon: NFL-TCKR-icon.ico embeds in the EXE; NFL-TCKR-icon.jpg
+  drives the window and system-tray icon (Qt could not paint this .ico in the
+  tray — empty availableSizes). Both files are bundled in the onefile build.
+- System tray: left-click (and double-click) opens the same menu as ticker
+  right-click (Settings, Refresh, Pause/Resume, About, Quit). After AppBar
+  register, TOOLWINDOW is restored so the bar stays tray-only (no taskbar
+  button) while desktop reservation still works.
+- Text glow (team names / post-game PASS·RUSH·REC headers): ascent+pad
+  anchoring so the bloom lines up with glyphs; mid-strength halo (visible
+  without a muddy box).
+- PyInstaller: bundle audio/td clips + timestamps; include QtMultimedia for
+  the TD music Qt fallback.
+
 0.1.72 — 2026-11-29
 -------------------
 - Live cards: inside the opponent's 20 the situation line turns red and reads

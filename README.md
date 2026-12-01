@@ -7,7 +7,7 @@ records, scores, down & distance, last play, QB stats, ball-on field position,
 and a possession football icon. Records stay beside the names for pregame,
 live, and final cards and refresh when ESPN updates them after a game ends.
 
-**Version:** 0.1.72  
+**Version:** 0.1.73  
 **Data:** ESPN public site API ([Public-ESPN-API](https://github.com/pseudo-r/Public-ESPN-API))
 
 ---

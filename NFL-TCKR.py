@@ -12,7 +12,7 @@ league leaders. Data via ESPN public site API. Integrates with Windows AppBar
 for docked desktop reservation (same model as MLB-TCKR).
 """
 
-VERSION = "0.1.72"
+VERSION = "0.1.73"
 
 import ctypes
 from ctypes import wintypes
@@ -146,6 +146,7 @@ SETTINGS_FILE = os.path.join(APPDATA_DIR, "NFL-TCKR.Settings.json")
 LOGO_DIR = os.path.join(APP_DIR, "logos")
 IMAGES_DIR = os.path.join(APP_DIR, "images")
 FOOTBALL_ICON_PATH = os.path.join(IMAGES_DIR, "football-icon.jpg")
+APP_ICON_PATH = os.path.join(APP_DIR, "NFL-TCKR-icon.ico")
 NFL_COM_LOGO_PATH = os.path.join(LOGO_DIR, "nfl-com-logo.png")
 AUDIO_DIR = os.path.join(APP_DIR, "audio")
 TD_MUSIC_PATH = os.path.join(AUDIO_DIR, "All 2025 NFL Touchdown Songs.mp3")  # source mashup
@@ -1093,6 +1094,56 @@ def build_loop_marker_card(host):
     painter.drawImage(pad_x, (h - logo_h) // 2, logo)
     painter.end()
     return image
+
+
+def _icon_from_image_file(path):
+    """Build a multi-size QIcon from a raster file Qt can decode (jpg/png/…)."""
+    if not path or not os.path.isfile(path):
+        return QtGui.QIcon()
+    src = QtGui.QImage(path)
+    if src.isNull():
+        pm0 = QtGui.QPixmap(path)
+        if pm0.isNull():
+            return QtGui.QIcon()
+        src = pm0.toImage()
+    if src.isNull():
+        return QtGui.QIcon()
+    icon = QtGui.QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        pm = QtGui.QPixmap.fromImage(
+            src.scaled(
+                size,
+                size,
+                QtCore.Qt.KeepAspectRatio,
+                QtCore.Qt.SmoothTransformation,
+            )
+        )
+        if not pm.isNull():
+            icon.addPixmap(pm)
+    return icon
+
+
+def load_app_icon():
+    """App / window / tray icon from NFL-TCKR-icon.jpg (or .ico if Qt can paint it).
+
+    PyQt5 often loads our .ico as a non-null QIcon with *empty* availableSizes,
+    which draws nothing in the system tray. Prefer the .jpg for runtime UI;
+    the .ico is still used as the Windows EXE resource via PyInstaller.
+    """
+    jpg = os.path.join(APP_DIR, "NFL-TCKR-icon.jpg")
+    if os.path.isfile(jpg):
+        icon = _icon_from_image_file(jpg)
+        if not icon.isNull() and icon.availableSizes():
+            return icon
+    if os.path.isfile(APP_ICON_PATH):
+        icon = _icon_from_image_file(APP_ICON_PATH)
+        if not icon.isNull() and icon.availableSizes():
+            return icon
+        # Last resort: raw QIcon from .ico (may still have empty sizes).
+        icon = QtGui.QIcon(APP_ICON_PATH)
+        if not icon.isNull() and icon.availableSizes():
+            return icon
+    return QtGui.QIcon()
 
 
 def get_football_icon(size=14):
@@ -4822,7 +4873,7 @@ def _pick_qb_segments(qbs, rotate_index):
 # Soft background glow (bloom behind content — not edge thickening)
 # ---------------------------------------------------------------------------
 _GLOW_BLOOM_PAD = 8  # px around logo glow layers (tighter = quieter halo)
-_GLOW_TEXT_PAD = 22   # extra room so text bloom can spread past glyphs
+_GLOW_TEXT_PAD = 14  # room for stroke + blur (between invisible and muddy box)
 
 
 def _approx_blur_pixmap(pm, strength=3):
@@ -4872,9 +4923,15 @@ def _glow_cache_put(cache, key, value, limit):
 
 
 def _text_glow_layers(font, text, glow_color):
-    """Bloom images for this text. Team names repeat every refresh, so cache them."""
+    """Bloom images for this text. Team names repeat every refresh, so cache them.
+
+    Anchor with pad + ascent (same baseline model as drawText). Keep stroke
+    and blur modest so post-game headers / team names get a tight halo, not
+    a muddy box behind the glyphs.
+    """
     gc = QtGui.QColor(glow_color)
     key = (
+        "v5",  # slightly stronger than v4 mid glow
         text,
         font.family(),
         int(font.pixelSize()),
@@ -4887,42 +4944,38 @@ def _text_glow_layers(font, text, glow_color):
         return cached
 
     fm = QtGui.QFontMetrics(font)
-    br = fm.tightBoundingRect(text)
-    if br.width() <= 0 or br.height() <= 0:
-        br = fm.boundingRect(text)
     pad = _GLOW_TEXT_PAD
-    tw = max(1, br.width() + pad * 2)
-    th = max(1, br.height() + pad * 2)
-    ox = pad - br.x()
-    oy = pad - br.top()
+    ascent = max(1, int(fm.ascent()))
+    descent = max(0, int(fm.descent()))
+    text_w = max(1, int(fm.horizontalAdvance(text)))
+    tw = max(1, text_w + pad * 2)
+    th = max(1, ascent + descent + pad * 2)
+    ox = float(pad)
+    oy = float(pad + ascent)
 
     glow = _blank_image(tw, th)
     gp = QtGui.QPainter(glow)
     gp.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
     gp.setRenderHint(QtGui.QPainter.Antialiasing, True)
     path = QtGui.QPainterPath()
-    path.addText(float(ox), float(oy), font, text)
-    for width, alpha in ((10, 70), (6, 110)):
+    path.addText(ox, oy, font, text)
+    for width, alpha in ((6, 80), (4, 120)):
         pen = QtGui.QPen(QtGui.QColor(gc.red(), gc.green(), gc.blue(), alpha))
         pen.setWidth(width)
         pen.setJoinStyle(QtCore.Qt.RoundJoin)
         pen.setCapStyle(QtCore.Qt.RoundCap)
         gp.strokePath(path, pen)
-    core = QtGui.QColor(gc.red(), gc.green(), gc.blue(), 180)
+    core = QtGui.QColor(gc.red(), gc.green(), gc.blue(), 165)
     gp.fillPath(path, core)
     gp.end()
 
-    bloom = _approx_blur_pixmap(glow, strength=8)
+    bloom = _approx_blur_pixmap(glow, strength=5)
     time.sleep(0)
-    bloom = _approx_blur_pixmap(bloom, strength=6)
+    bloom = _approx_blur_pixmap(bloom, strength=3)
     time.sleep(0)
-    bloom = _approx_blur_pixmap(bloom, strength=4)
-    time.sleep(0)
-    wide = _approx_blur_pixmap(bloom, strength=7)
+    wide = _approx_blur_pixmap(bloom, strength=5)
     layers = (bloom, wide, ox, oy)
     _glow_cache_put(_GLOW_LAYER_CACHE, key, layers, 1600)
-    # One card used to blur every glyph without returning to the scroll
-    # thread. Yield so a cold halo cannot hold the clock for the whole card.
     time.sleep(0)
     return layers
 
@@ -4934,11 +4987,12 @@ def _draw_text_glow(painter, x, y, text, fill_color, glow_color):
         painter.drawText(x, y, text)
         return
     bloom, wide, ox, oy = _text_glow_layers(painter.font(), text, glow_color)
-    bx = int(x - ox)
-    by = int(y - oy)
+    # ox/oy are baseline offsets inside the bloom image (pad, pad+ascent).
+    bx = int(round(x - ox))
+    by = int(round(y - oy))
     painter.setOpacity(0.28)
     painter.drawImage(bx, by, wide)
-    painter.setOpacity(0.40)
+    painter.setOpacity(0.42)
     painter.drawImage(bx, by, bloom)
     painter.setOpacity(1.0)
 
@@ -8319,7 +8373,12 @@ class TickerMirror(QtWidgets.QWidget):
             now = owner._elapsed.nsecsElapsed() / 1_000_000.0
             phase_elapsed = now - owner._alert_phase_start
             owner._render_scoring_alert(
-                painter, owner._alert_phase, phase_elapsed, w=w, h=h
+                painter,
+                owner._alert_phase,
+                phase_elapsed,
+                w=w,
+                h=h,
+                dpr=self.dpr,
             )
             painter.end()
             return
@@ -8477,6 +8536,10 @@ class NFLTicker(QtWidgets.QWidget):
         self._last_scoring_alert = None
         self._alert_phase = "idle"  # idle | in | hold | out
         self._alert_phase_start = 0.0
+        self._alert_layers = {}  # (w, h, dpr) -> pre-rasterized banner layers
+        self._strip_publish_deferred = False  # slate rebuild waiting on alert
+        self._card_build_deferred = False  # card paint queue waiting on alert
+        self._last_alert_hitch_t = 0.0
         self._seen_scoring_ids = set()  # "gameId:playId" already observed
         self._seen_big_play_ids = set()  # same key; one banner per play
         self._seeded_games = set()  # game_ids whose existing plays were seeded (no flash)
@@ -8893,32 +8956,8 @@ class NFLTicker(QtWidgets.QWidget):
         )
         _dbg(f"font scoring alert: {family} (ticker face, sized to the bar)")
 
-    def _build_tray(self):
-        icon_path = FOOTBALL_ICON_PATH
-        if os.path.isfile(icon_path):
-            icon = QtGui.QIcon(icon_path)
-        else:
-            icon = self.style().standardIcon(QtWidgets.QStyle.SP_ComputerIcon)
-        self.tray = QtWidgets.QSystemTrayIcon(icon, self)
-        self.tray.setToolTip(f"NFL-TCKR {VERSION}")
-        menu = QtWidgets.QMenu()
-        menu.addAction("Settings…", self.open_settings)
-        menu.addAction("Refresh now", self.refresh_games)
-        menu.addSeparator()
-        menu.addAction("Pause / Resume", self.toggle_pause)
-        menu.addSeparator()
-        menu.addAction("About…", self.show_about)
-        menu.addSeparator()
-        menu.addAction("Quit", QtWidgets.QApplication.quit)
-        self.tray.setContextMenu(menu)
-        self.tray.activated.connect(
-            lambda reason: self.open_settings()
-            if reason == QtWidgets.QSystemTrayIcon.DoubleClick else None
-        )
-        self.tray.show()
-
-    def _context_menu(self, global_pos):
-        menu = QtWidgets.QMenu(self)
+    def _populate_app_menu(self, menu):
+        """Same actions for tray click and ticker right-click."""
         menu.addAction("Settings…", self.open_settings)
         menu.addAction("Refresh", self.refresh_games)
         menu.addAction("Pause / Resume", self.toggle_pause)
@@ -8926,6 +8965,45 @@ class NFLTicker(QtWidgets.QWidget):
         menu.addAction("About…", self.show_about)
         menu.addSeparator()
         menu.addAction("Quit", QtWidgets.QApplication.quit)
+
+    def _build_tray(self):
+        # Branded NFL-TCKR-icon for window + tray (jpg preferred — see load_app_icon).
+        if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            print("[NFL-TCKR] system tray not available — skipping tray icon")
+            return
+        app_icon = load_app_icon()
+        if app_icon.isNull() or not app_icon.availableSizes():
+            print("[NFL-TCKR] app icon missing/empty — using style fallback for tray")
+            app_icon = self.style().standardIcon(QtWidgets.QStyle.SP_ComputerIcon)
+        self.setWindowIcon(app_icon)
+        self.tray = QtWidgets.QSystemTrayIcon(app_icon, self)
+        self.tray.setIcon(app_icon)
+        self.tray.setToolTip(f"NFL-TCKR {VERSION}")
+        self._tray_menu = QtWidgets.QMenu()
+        self._populate_app_menu(self._tray_menu)
+        # Right-click uses this; left-click handled in _on_tray_activated.
+        self.tray.setContextMenu(self._tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+        print(
+            f"[NFL-TCKR] tray icon visible={self.tray.isVisible()} "
+            f"sizes={list(app_icon.availableSizes())}",
+            flush=True,
+        )
+
+    def _on_tray_activated(self, reason):
+        """Left-click (and double-click) opens the same menu as ticker right-click."""
+        if reason in (
+            QtWidgets.QSystemTrayIcon.Trigger,
+            QtWidgets.QSystemTrayIcon.DoubleClick,
+        ):
+            menu = getattr(self, "_tray_menu", None)
+            if menu is not None:
+                menu.popup(QtGui.QCursor.pos())
+
+    def _context_menu(self, global_pos):
+        menu = QtWidgets.QMenu(self)
+        self._populate_app_menu(menu)
         menu.exec_(global_pos)
 
     def show_about(self):
@@ -9098,6 +9176,11 @@ class NFLTicker(QtWidgets.QWidget):
 
     def _publish_strip(self):
         """Queue changed cards on the GUI thread — one paint per event-loop turn."""
+        # Alert paints are time-critical; defer slate/card rebuilds until it ends.
+        if self._current_alert is not None:
+            self._strip_publish_deferred = True
+            return
+        self._strip_publish_deferred = False
         eff = self._effective_settings()
         layout = _layout_tuple(eff, self.ticker_height, self.dpr)
         if layout != self._card_cache_layout:
@@ -9173,6 +9256,11 @@ class NFLTicker(QtWidgets.QWidget):
             return
         if self._card_paint_busy:
             return
+        # Keep the GUI free for the scoring banner; resume after _finish_alert.
+        if self._current_alert is not None:
+            self._card_build_deferred = True
+            return
+        self._card_build_deferred = False
         jobs = self._build_jobs
         i = self._build_i
         if i >= len(jobs):
@@ -9209,15 +9297,24 @@ class NFLTicker(QtWidgets.QWidget):
         thread.finished.connect(lambda t=thread: self._drop_card_thread(t))
         thread.start()
 
+    def _queue_next_build_card(self, gen):
+        """Start the next card paint after a short gap so VBlank can breathe."""
+        if gen != self._build_gen:
+            return
+        if self._current_alert is not None:
+            self._card_build_deferred = True
+            return
+        # ~1.5 refreshes @60Hz — enough for a scroll frame between card starts.
+        QtCore.QTimer.singleShot(24, lambda g=gen: self._paint_one_build_card(g))
+
     def _on_card_painted(self, payload):
-        """Install one finished card, then queue the next. Scroll never waited on it."""
+        """Cache one finished card; swap the strip when the build is done (or first load)."""
+        handoff_t0 = time.perf_counter()
         self._card_paint_busy = False
         gen = payload.get("gen")
         if gen != self._build_gen:
             if self._build_jobs and self._build_i < len(self._build_jobs):
-                QtCore.QTimer.singleShot(
-                    0, lambda g=self._build_gen: self._paint_one_build_card(g),
-                )
+                self._queue_next_build_card(self._build_gen)
             return
         game = payload.get("game") or {}
         kind = payload.get("kind")
@@ -9251,14 +9348,23 @@ class NFLTicker(QtWidgets.QWidget):
                 _dbg(f"card off-thread {work.strip()} {ms:.0f}ms")
         self._build_i += 1
         done = self._build_i >= len(self._build_jobs)
-        self._install_scroll_cards(
-            self._cards_for_build_install(),
-            dict(self._build_cache),
-            self._build_fp,
-            complete=done,
-        )
+        # Alert: keep cache warm but do not pointer-swap / repaint the strip.
+        if self._current_alert is not None:
+            self._card_build_deferred = True
+            self._note_gui_work("card-handoff", handoff_t0, min_ms=1.0)
+            return
+        # First load: progressive installs. Live refresh: one atomic swap at end
+        # so mid-build width wobble does not hitch the scroll clock.
+        if done or not self._scroll_entries:
+            self._install_scroll_cards(
+                self._cards_for_build_install(),
+                dict(self._build_cache),
+                self._build_fp,
+                complete=done,
+            )
+        self._note_gui_work("card-handoff", handoff_t0, min_ms=1.0)
         if not done:
-            QtCore.QTimer.singleShot(0, lambda g=gen: self._paint_one_build_card(g))
+            self._queue_next_build_card(gen)
         else:
             self._finish_card_build(gen)
 
@@ -9881,6 +9987,7 @@ class NFLTicker(QtWidgets.QWidget):
         self._current_alert = self._alert_queue.pop(0)
         if self._current_alert.get("replayable", True):
             self._last_scoring_alert = dict(self._current_alert)
+        self._alert_layers = {}
         self._alert_phase = "in"
         self._alert_phase_start = self._elapsed.nsecsElapsed() / 1_000_000.0
         self._alert_timer.start(self._scroll_timer_interval_ms)
@@ -9920,55 +10027,34 @@ class NFLTicker(QtWidgets.QWidget):
         self.update()
         self._repaint_mirrors(vsync=False)
 
+    def _resume_work_after_alert(self):
+        """Run slate/card work that was held back so the banner stayed smooth."""
+        if self._current_alert is not None:
+            return
+        if self._strip_publish_deferred:
+            self._strip_publish_deferred = False
+            self._card_build_deferred = False
+            QtCore.QTimer.singleShot(0, self._publish_strip)
+            return
+        if self._card_build_deferred:
+            self._card_build_deferred = False
+            gen = self._build_gen
+            QtCore.QTimer.singleShot(0, lambda g=gen: self._paint_one_build_card(g))
+
     def _finish_alert(self):
         self._alert_timer.stop()
         self._current_alert = None
         self._alert_phase = "idle"
+        self._alert_layers = {}
         self.update()
         self._repaint_mirrors(vsync=False)
         if self._alert_queue:
             QtCore.QTimer.singleShot(250, self._start_next_alert)
-
-    def _render_scoring_alert(self, painter, phase, phase_elapsed_ms, w=None, h=None):
-        """Full-bar team-color flash with sweep reveal (borrowed from MLB-TCKR)."""
-        alert = self._current_alert
-        if alert is None:
-            return
-        if w is None:
-            w = self.width()
-        if h is None:
-            h = self.height()
-        if phase == "in":
-            bg_a = min(1.0, phase_elapsed_ms / 200.0)
-        elif phase == "hold":
-            bg_a = 1.0
         else:
-            bg_a = max(0.0, 1.0 - phase_elapsed_ms / SCORE_ALERT_OUT_MS)
-        if bg_a <= 0.01:
-            return
+            self._resume_work_after_alert()
 
-        tc = QtGui.QColor(alert["team_color"])
-        tc.setAlphaF(0.82 * bg_a)
-        painter.fillRect(0, 0, w, h, tc)
-
-        vign = QtGui.QLinearGradient(0, 0, 0, h)
-        vign.setColorAt(0.0, QtGui.QColor(0, 0, 0, int(110 * bg_a)))
-        vign.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
-        painter.fillRect(0, 0, w, h, vign)
-
-        # Hold: headline for SCORE_ALERT_HEADLINE_MS, then detail. Slide-in
-        # shows headline; slide-out keeps the detail that was already up.
-        if phase == "out" or (
-            phase == "hold" and phase_elapsed_ms >= SCORE_ALERT_HEADLINE_MS
-        ):
-            text = alert.get("detail") or alert.get("text") or ""
-        else:
-            text = (
-                alert.get("headline")
-                or alert.get("detail")
-                or alert.get("text")
-                or ""
-            )
+    def _fit_alert_font(self, text, w, h):
+        """Largest bold ticker font that fits the banner text (same rules as before)."""
         family = load_ticker_font()
         min_px = max(10, int(h * 0.25))
         max_px = int(h * 0.58)
@@ -9983,49 +10069,147 @@ class NFLTicker(QtWidgets.QWidget):
         af = QtGui.QFont(family)
         af.setPixelSize(font_px)
         af.setBold(True)
+        return af
+
+    def _alert_text_image(self, text, w, h, dpr):
+        """Rasterize centered gold banner text once; reused every alert frame."""
+        dpr = max(1.0, float(dpr or 1.0))
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        img = QtGui.QImage(pw, ph, QtGui.QImage.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(QtCore.Qt.transparent)
+        if not text:
+            return img
+        af = self._fit_alert_font(text, w, h)
         fm = QtGui.QFontMetrics(af)
         tw = fm.horizontalAdvance(text)
         tx = (w - tw) // 2
         br = fm.boundingRect("ABCWMgy0123456789")
         ty = (h - br.height()) // 2 - br.top()
+        p = QtGui.QPainter(img)
+        p.setFont(af)
+        p.setPen(QtGui.QColor("#FFD700"))
+        p.drawText(tx, ty, text)
+        p.end()
+        return img
+
+    def _alert_bg_image(self, team_color, w, h, dpr):
+        """Team-color fill + vignette at full strength; frame alpha via setOpacity."""
+        dpr = max(1.0, float(dpr or 1.0))
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        img = QtGui.QImage(pw, ph, QtGui.QImage.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(img)
+        tc = QtGui.QColor(team_color)
+        tc.setAlphaF(0.82)
+        p.fillRect(0, 0, w, h, tc)
+        vign = QtGui.QLinearGradient(0, 0, 0, h)
+        vign.setColorAt(0.0, QtGui.QColor(0, 0, 0, 110))
+        vign.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+        p.fillRect(0, 0, w, h, vign)
+        p.end()
+        return img
+
+    def _alert_layers_for(self, alert, w, h, dpr):
+        """Cached banner bitmaps for this alert size (appearance unchanged)."""
+        dpr_key = round(max(1.0, float(dpr or 1.0)), 3)
+        key = (int(w), int(h), dpr_key)
+        cache = self._alert_layers.get(key)
+        token = (
+            alert.get("team_color"),
+            alert.get("headline"),
+            alert.get("detail"),
+            alert.get("text"),
+        )
+        if cache is not None and cache.get("token") == token:
+            return cache
+        headline = (
+            alert.get("headline")
+            or alert.get("detail")
+            or alert.get("text")
+            or ""
+        )
+        detail = alert.get("detail") or alert.get("text") or ""
+        layers = {
+            "token": token,
+            "bg": self._alert_bg_image(alert["team_color"], w, h, dpr_key),
+            "headline": self._alert_text_image(headline, w, h, dpr_key),
+            "detail": self._alert_text_image(detail, w, h, dpr_key),
+        }
+        self._alert_layers[key] = layers
+        return layers
+
+    def _render_scoring_alert(self, painter, phase, phase_elapsed_ms, w=None, h=None, dpr=None):
+        """Full-bar team-color flash with sweep reveal (borrowed from MLB-TCKR)."""
+        alert = self._current_alert
+        if alert is None:
+            return
+        if w is None:
+            w = self.width()
+        if h is None:
+            h = self.height()
+        if dpr is None:
+            dpr = float(getattr(self, "dpr", 1.0) or 1.0)
+        if phase == "in":
+            bg_a = min(1.0, phase_elapsed_ms / 200.0)
+        elif phase == "hold":
+            bg_a = 1.0
+        else:
+            bg_a = max(0.0, 1.0 - phase_elapsed_ms / SCORE_ALERT_OUT_MS)
+        if bg_a <= 0.01:
+            return
+
+        layers = self._alert_layers_for(alert, w, h, dpr)
+        # Hold: headline for SCORE_ALERT_HEADLINE_MS, then detail. Slide-in
+        # shows headline; slide-out keeps the detail that was already up.
+        if phase == "out" or (
+            phase == "hold" and phase_elapsed_ms >= SCORE_ALERT_HEADLINE_MS
+        ):
+            text_img = layers["detail"]
+        else:
+            text_img = layers["headline"]
+
+        painter.setOpacity(bg_a)
+        painter.drawImage(0, 0, layers["bg"])
 
         if phase == "in":
             t = min(phase_elapsed_ms, float(SCORE_ALERT_IN_MS))
             sweep_x = (w + 40) * (1.0 - t / SCORE_ALERT_IN_MS) - 20
-            dim = QtGui.QColor("#FFD700")
-            dim.setAlphaF(0.22 * bg_a)
-            painter.setFont(af)
-            painter.setPen(dim)
-            painter.drawText(tx, ty, text)
+            painter.setOpacity(0.22 * bg_a)
+            painter.drawImage(0, 0, text_img)
             left_w = max(0.0, sweep_x)
             if left_w > 0:
                 painter.save()
+                # Match prior drawText: revealed gold is fully opaque.
+                painter.setOpacity(1.0)
                 painter.setClipRect(QtCore.QRectF(0, 0, left_w, h))
-                painter.setPen(QtGui.QColor("#FFD700"))
-                painter.drawText(tx, ty, text)
+                painter.drawImage(0, 0, text_img)
                 painter.restore()
             beam_w = max(1, int(w * 0.08))
+            painter.setOpacity(1.0)
             beam = QtGui.QLinearGradient(sweep_x - beam_w, 0, sweep_x + beam_w, 0)
             beam.setColorAt(0.0, QtGui.QColor(255, 215, 0, 0))
             beam.setColorAt(0.5, QtGui.QColor(255, 255, 220, int(200 * bg_a)))
             beam.setColorAt(1.0, QtGui.QColor(255, 215, 0, 0))
             painter.fillRect(QtCore.QRectF(sweep_x - beam_w, 0, beam_w * 2, h), beam)
         else:
-            gold = QtGui.QColor("#FFD700")
-            gold.setAlphaF(bg_a)
-            painter.setFont(af)
-            painter.setPen(gold)
-            # Gentle pulse on hold
+            # Gentle pulse on hold — same scale math, rasterized text.
             if phase == "hold":
                 pulse = 1.0 + 0.03 * abs(((phase_elapsed_ms / 400.0) % 2) - 1)
                 painter.save()
+                painter.setOpacity(bg_a)
                 painter.translate(w / 2, h / 2)
                 painter.scale(pulse, pulse)
                 painter.translate(-w / 2, -h / 2)
-                painter.drawText(tx, ty, text)
+                painter.drawImage(0, 0, text_img)
                 painter.restore()
             else:
-                painter.drawText(tx, ty, text)
+                painter.setOpacity(bg_a)
+                painter.drawImage(0, 0, text_img)
+        painter.setOpacity(1.0)
 
     def _rotate_qb(self):
         self.qb_rotate_index += 1
@@ -10134,7 +10318,16 @@ class NFLTicker(QtWidgets.QWidget):
         if tick_dt is None or self._intro_hold:
             return
         period = float(getattr(self, "_vblank_period_ms", 0) or 16.7)
-        if tick_dt < max(28.0, period * 2.0):
+        # Alert frames intentionally pause scroll and repaint the banner; only
+        # flag severe stalls, and at most once every 2s, so logs stay useful.
+        if paused and reason == "alert":
+            if tick_dt < max(90.0, period * 5.0):
+                return
+            now_gate = time.perf_counter()
+            if now_gate - float(self._last_alert_hitch_t or 0.0) < 2.0:
+                return
+            self._last_alert_hitch_t = now_gate
+        elif tick_dt < max(28.0, period * 2.0):
             return
         now = time.perf_counter()
         window = tick_dt / 1000.0 + 0.008
@@ -10146,6 +10339,10 @@ class NFLTicker(QtWidgets.QWidget):
         queue = float(getattr(self, "_vblank_queue_ms", 0.0) or 0.0) if vsync else 0.0
         if items:
             why = "; ".join(items)
+        elif self._card_paint_busy or (
+            self._build_jobs and self._build_i < len(self._build_jobs)
+        ):
+            why = "card rebuild in flight (GUI handoff / thread churn)"
         elif queue >= 8.0:
             why = "GUI busy, no tagged work in the gap"
         elif vsync:
@@ -10373,7 +10570,9 @@ class NFLTicker(QtWidgets.QWidget):
         if self._current_alert is not None:
             now = self._elapsed.nsecsElapsed() / 1_000_000.0
             phase_elapsed = now - self._alert_phase_start
-            self._render_scoring_alert(painter, self._alert_phase, phase_elapsed)
+            self._render_scoring_alert(
+                painter, self._alert_phase, phase_elapsed, dpr=self.dpr,
+            )
             painter.end()
             self._finish_paint_profile(_paint_t0, paint_dt)
             return
@@ -10455,6 +10654,7 @@ class NFLTicker(QtWidgets.QWidget):
         if not last:
             return
         self._current_alert = dict(last)
+        self._alert_layers = {}
         self._alert_phase = "in"
         self._alert_phase_start = self._elapsed.nsecsElapsed() / 1_000_000.0
         if not self._alert_timer.isActive():
@@ -10677,6 +10877,11 @@ class NFLTicker(QtWidgets.QWidget):
                 # Another dock often reserves the top after our first register.
                 QtCore.QTimer.singleShot(700, self._sync_appbar_below_top_docks)
                 QtCore.QTimer.singleShot(1800, self._sync_appbar_below_top_docks)
+            else:
+                # Floating mode: keep Qt.Tool / TOOLWINDOW (tray only, no taskbar).
+                QtCore.QTimer.singleShot(
+                    0, lambda: self._hide_hwnd_from_taskbar(int(self.winId()))
+                )
             if not self._fullscreen_timer.isActive():
                 self._fullscreen_timer.start()
 
@@ -11059,10 +11264,12 @@ class NFLTicker(QtWidgets.QWidget):
         return getattr(self, "_appbar_stack_top_phys", 0) == 0
 
     def _prepare_hwnd_for_appbar(self, hwnd):
-        """Drop WS_EX_TOOLWINDOW so the shell includes this bar in the work area.
+        """Briefly drop WS_EX_TOOLWINDOW so Explorer includes this bar in rcWork.
 
         Qt.Tool sets TOOLWINDOW (no taskbar button). Explorer often ignores those
         HWNDs when computing rcWork, so other windows open underneath the ticker.
+        After AppBar SETPOS we restore TOOLWINDOW via ``_hide_hwnd_from_taskbar``
+        so the bar lives in the tray only — not on the taskbar.
         """
         if sys.platform != "win32" or not hwnd:
             return
@@ -11080,6 +11287,24 @@ class NFLTicker(QtWidgets.QWidget):
                 0x0001 | 0x0002 | 0x0004 | 0x0020,  # NOMOVE NOSIZE NOZORDER FRAMECHANGED
             )
             print("[AppBar] Cleared WS_EX_TOOLWINDOW so Explorer reserves this strip")
+
+    def _hide_hwnd_from_taskbar(self, hwnd):
+        """Restore TOOLWINDOW / clear APPWINDOW so the HWND has no taskbar button."""
+        if sys.platform != "win32" or not hwnd:
+            return
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        user32 = ctypes.windll.user32
+        style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+        new_style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if new_style == style:
+            return
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        user32.SetWindowPos(
+            hwnd, 0, 0, 0, 0, 0,
+            0x0001 | 0x0002 | 0x0004 | 0x0020,  # NOMOVE NOSIZE NOZORDER FRAMECHANGED
+        )
 
     def _notify_same_monitor_work_area_change(self):
         """Tell same-monitor windows to refresh work-area (no HWND_BROADCAST)."""
@@ -11294,6 +11519,7 @@ class NFLTicker(QtWidgets.QWidget):
             self._force_work_area_below_strip(
                 hmonitor, max(int(new_reserved[3]), bottom)
             )
+            self._hide_hwnd_from_taskbar(hwnd)
             return
 
         self._appbar_stack_top_phys = int(abd.rc.top - phys_y)
@@ -11329,6 +11555,7 @@ class NFLTicker(QtWidgets.QWidget):
         if notify_work_area:
             self._notify_same_monitor_work_area_change()
 
+        self._hide_hwnd_from_taskbar(hwnd)
         tag = f" ({reason})" if reason else ""
         print(
             f"[AppBar] Refreshed position{tag} — "
@@ -11372,6 +11599,7 @@ class NFLTicker(QtWidgets.QWidget):
             self._parking_appbar_window = False
         self._force_work_area_below_strip(hmonitor, top_phys + phys_height)
         self._notify_same_monitor_work_area_change()
+        self._hide_hwnd_from_taskbar(hwnd)
         wr = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(wr))
         print(
@@ -11452,6 +11680,8 @@ class NFLTicker(QtWidgets.QWidget):
             f"monitor top={mi.rcMonitor.top}, rcWork.top={mi.rcWork.top}"
         )
         self._refresh_appbar_geometry(notify_work_area=True, reason="register")
+        # AppBar needs APPWINDOW briefly; put TOOLWINDOW back so we stay tray-only.
+        self._hide_hwnd_from_taskbar(hwnd)
         self._schedule_workarea_rebroadcasts()
         remember = getattr(self, "_maybe_persist_dock_screen", None)
         if remember is not None:
@@ -11661,6 +11891,7 @@ for _appbar_name in (
     "_park_window_at_reserved",
     "_work_area_notify_allowed",
     "_prepare_hwnd_for_appbar",
+    "_hide_hwnd_from_taskbar",
     "_notify_same_monitor_work_area_change",
     "_force_work_area_below_strip",
     "_schedule_workarea_rebroadcasts",
@@ -11711,6 +11942,14 @@ def main():
     if _cli_test:
         print("[NFL-TCKR] -test: fake live slate (no ESPN)", flush=True)
     print(f"[NFL-TCKR] logos: {LOGO_DIR}", flush=True)
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+    print(
+        f"[NFL-TCKR] app icon: {APP_ICON_PATH} "
+        f"({'ok' if os.path.isfile(APP_ICON_PATH) else 'MISSING'})",
+        flush=True,
+    )
     print(
         f"[NFL-TCKR] football icon: {FOOTBALL_ICON_PATH} "
         f"({'ok' if os.path.isfile(FOOTBALL_ICON_PATH) else 'MISSING'})",
