@@ -1,6 +1,20 @@
 NFL-TCKR CHANGELOG
 ==================
 
+0.1.74 — 2026-12-06
+-------------------
+- Live cards sit tighter: less empty space between each score and the center
+  clock/situation. The center column is the widest of the clock, a long
+  down-and-distance, a long timeout, or a two-line GOAL LINE situation, with
+  about 12px of padding on each side. Scores reserve a stable 3-digit width
+  so the layout does not jump when the score changes.
+- The possession football sits on the logo side of the score, so a possession
+  change does not shift the digits or the center gap.
+- The red-zone vertical bar between the record and the team name is slightly
+  thicker (4px, was 3px).
+- While the ticker is paused (P, Space, hover, or Follow), an inside-the-10
+  red-zone bar keeps pulsing and the scroll stays still.
+
 0.1.73 — 2026-11-30
 -------------------
 - Scoring alert hitch: pre-rasterize banner fill/vignette/gold text once per
