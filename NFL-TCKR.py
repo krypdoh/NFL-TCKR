@@ -1,7 +1,7 @@
 """
 Author: Paul R. Charovkine <krypdoh@gmail.com>
 Program: NFL-TCKR.py
-Date: 2026.11.29
+Date: 2026.12.06
 Copyright: 2026 Paul R. Charovkine
 
 Description:
@@ -12,7 +12,7 @@ league leaders. Data via ESPN public site API. Integrates with Windows AppBar
 for docked desktop reservation (same model as MLB-TCKR).
 """
 
-VERSION = "0.1.73"
+VERSION = "0.1.74"
 
 import ctypes
 from ctypes import wintypes
@@ -2296,8 +2296,64 @@ def _glyph_line(fm, text, fallback="A"):
     return br.height(), ascent
 
 
+def _min_wrap_width(fm, text, max_lines):
+    """Narrowest width that wraps text into max_lines without clipping a word."""
+    words = (text or "").split()
+    if not words or fm is None:
+        return 0
+    longest = max(int(fm.horizontalAdvance(w)) for w in words)
+    full = int(fm.horizontalAdvance(text))
+    if full <= longest or int(max_lines) <= 1:
+        return full
+
+    def _nlines(width):
+        lines = 1
+        cur = words[0]
+        for word in words[1:]:
+            trial = cur + " " + word
+            if fm.horizontalAdvance(trial) <= width:
+                cur = trial
+            else:
+                lines += 1
+                cur = word
+        return lines
+
+    lo, hi = longest, full
+    best = full
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if _nlines(mid) <= int(max_lines):
+            best = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return int(best)
+
+
+def _stable_live_center_width(time_m, sit_m, play_m):
+    """Width of the live center column. Fixed samples, not the current string.
+
+    A one-line "GOAL LINE  1ST & GOAL ON WSH 49" is much wider than the clock
+    or a timeout line. Reserving that full advance and centering the shorter
+    lines left the empty side gaps. The column is the wider of the clock, a
+    long down-and-distance, a long timeout (play face), and that goal-line
+    sample once it wraps to two lines — no pad inside the column.
+    """
+    clock = int(time_m.horizontalAdvance("12:00 - 2ND"))
+    down = int(sit_m.horizontalAdvance("4TH & 25 ON WSH 49")) if sit_m is not None else 0
+    timeout = (
+        int(play_m.horizontalAdvance("OFFICIAL TIMEOUT AT 02:06"))
+        if play_m is not None else 0
+    )
+    zone = (
+        _min_wrap_width(sit_m, "GOAL LINE  1ST & GOAL ON WSH 49", 2)
+        if sit_m is not None else 0
+    )
+    return max(clock, down, timeout, zone, 48)
+
+
 def _live_center_rows(height, time_m, sit_m, play_m, clock_text, situation_line,
-                      play_lines, gap=1, max_play_lines=2):
+                      play_lines, gap=1, max_play_lines=2, sit_lines=None):
     """Fixed vertical slots for live clock / down / play wrap lines.
 
     The clock row is always the same, even when down or last play is empty.
@@ -2305,35 +2361,48 @@ def _live_center_rows(height, time_m, sit_m, play_m, clock_text, situation_line,
     half (above the score midline) without hugging the top edge.
     Last-play lines are nudged down slightly; clock and down stay put.
     max_play_lines is 2 or 3 — height fit may drop from 3 to 2.
+    sit_lines (up to two) overrides the single situation_line. Pass two
+    samples when measuring the worst-case stack so a red-zone wrap does not
+    later change the font size or the column width.
     """
     play_nudge = 2  # px; last-play only — do not move clock / down
     n_play = 3 if int(max_play_lines) >= 3 else 2
+    if sit_lines is None:
+        sit_lines = [situation_line] if situation_line else []
+    sit_lines = [ln for ln in sit_lines if ln][:2]
+    n_sit = max(1, len(sit_lines))
     clock_h, clock_a = _glyph_line(time_m, clock_text or "0:00 - 2ND")
-    sit_h, sit_a = _glyph_line(sit_m, situation_line or "1ST & 10 ON AAA 00")
+    sit_sample = sit_lines[0] if sit_lines else "1ST & 10 ON AAA 00"
+    sit_h, sit_a = _glyph_line(sit_m, sit_sample)
     play_sample = (play_lines[0] if play_lines else "LAST PLAY")
     play_h, play_a = _glyph_line(play_m, play_sample)
     clock_to_sit = max(4, gap + 3)
+    sit_to_sit = max(1, gap)
     sit_to_play = max(3, gap + 2)
     play_to_play = gap
     reserved = (
-        clock_h + sit_h + n_play * play_h
-        + clock_to_sit + sit_to_play + play_to_play * (n_play - 1)
+        clock_h + n_sit * sit_h + n_play * play_h
+        + clock_to_sit + sit_to_sit * (n_sit - 1) + sit_to_play
+        + play_to_play * (n_play - 1)
     )
     y0 = max(2, (int(height) - reserved) // 2)
     sit_y = y0 + clock_h + clock_to_sit
-    play_y = sit_y + sit_h + sit_to_play + play_nudge
+    sit2_y = sit_y + sit_h + sit_to_sit
+    play_anchor = sit2_y if n_sit >= 2 else sit_y
+    play_y = play_anchor + sit_h + sit_to_play + play_nudge
     play2_y = play_y + play_h + play_to_play
     play3_y = play2_y + play_h + play_to_play
     # Keep play lines inside the bar if the nudge would clip the bottom.
     last_bottom = (play3_y if n_play >= 3 else play2_y) + play_h
     overflow = last_bottom - int(height)
     if overflow > 0:
-        play_y = max(sit_y + sit_h + sit_to_play, play_y - overflow)
+        play_y = max(play_anchor + sit_h + sit_to_play, play_y - overflow)
         play2_y = play_y + play_h + play_to_play
         play3_y = play2_y + play_h + play_to_play
     return {
         "time": (y0, clock_a),
         "sit": (sit_y, sit_a),
+        "sit2": (sit2_y, sit_a),
         "play": (play_y, play_a),
         "play2": (play2_y, play_a),
         "play3": (play3_y, play_a),
@@ -5189,11 +5258,6 @@ def _game_visual_key(game, qb_rotate_index, settings):
     )
 
 
-def _score_is_wide(value):
-    """True when a score needs more than the reserved two-digit column."""
-    return len(str(value or "").strip()) >= 3
-
-
 def _game_base_key(game, qb_rotate_index, settings):
     """Pixels that do not change when the clock, down, play, score, or passer line ticks.
 
@@ -5227,8 +5291,8 @@ def _game_base_key(game, qb_rotate_index, settings):
         game.get("home_record"),
         # Red-zone side widens that team's record/name gap in the base image.
         (_red_zone_chrome(game) or {}).get("side") or "",
-        _score_is_wide(game.get("away_score")),
-        _score_is_wide(game.get("home_score")),
+        # Score column is always the 3-digit sample, so 9 → 10 → 100 does not
+        # change this image. The digits themselves are the overlay.
         bool(settings.get("show_possession", True)),
     )
 
@@ -5609,11 +5673,13 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     home_score = str(game.get("home_score") or "0") if show_scores else ""
     away_score_w = score_m.horizontalAdvance(away_score) if away_score else 0
     home_score_w = score_m.horizontalAdvance(home_score) if home_score else 0
-    # Reserve at least two score digits so 7→17 does not shift center / logos.
-    # Wider only when a score is already 3+ digits (rare) so it is not clipped.
-    _score_slot_min = score_m.horizontalAdvance("00") if show_scores else 0
-    away_score_col = max(away_score_w, _score_slot_min) if away_score else 0
-    home_score_col = max(home_score_w, _score_slot_min) if home_score else 0
+    # Always the 3-digit sample. 1-, 2-, and 3-digit scores share one column
+    # so the center and logos do not shift when the score gains a digit.
+    # Digits stay centered in that column: spare width splits toward the logo
+    # and toward the center instead of opening one side only.
+    _score_slot = score_m.horizontalAdvance("999") if show_scores else 0
+    away_score_col = _score_slot if show_scores else 0
+    home_score_col = _score_slot if show_scores else 0
 
     down = (game.get("down_distance") or "").strip()
     ball_on = (game.get("ball_on") or "").strip() if show_ball else ""
@@ -5683,28 +5749,22 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
         if play_px < 1:
             play_px = max(8, min(14, int(h * 0.14)))
         sit_px0, play_px0 = sit_px, play_px
-        # Stable live center: clock + fixed max-down samples only.
-        # Play wraps inside this column; it must not widen the card.
-        sit_font.setPixelSize(sit_px0)
-        sit_m = QtGui.QFontMetrics(sit_font)
-        _clock_budget = time_m.horizontalAdvance("12:00 - 2ND")
-        # Reserve the goal-line prefix so a red-zone line is not clipped.
-        _down_budget = sit_m.horizontalAdvance("GOAL LINE  1ST & GOAL ON WSH 49")
-        center_main_w = max(int(_clock_budget), int(_down_budget), 48)
+        # Column width and face size come from fixed samples (clock, a long
+        # down, a long timeout, the goal-line line on two rows). The live
+        # string is wrapped inside that column; it must not change the width.
         max_play_lines = 3
-        lp_lines = []
+        center_main_w = 48
         while True:
             sit_font.setPixelSize(sit_px)
             play_font.setPixelSize(play_px)
             sit_m = QtGui.QFontMetrics(sit_font)
             play_m = QtGui.QFontMetrics(play_font)
-            lp_lines = (
-                _fit_lines(play_text, play_m, center_main_w, max_play_lines)
-                if play_text else []
-            )
+            center_main_w = _stable_live_center_width(time_m, sit_m, play_m)
             plan = _live_center_rows(
-                h, time_m, sit_m, play_m, clock_text, situation_line, lp_lines,
+                h, time_m, sit_m, play_m, "12:00 - 2ND", "",
+                ["LAST PLAY"] * max_play_lines,
                 max_play_lines=max_play_lines,
+                sit_lines=["GOAL LINE  1ST & GOAL", "ON WSH 49"],
             )
             if plan["reserved"] <= h:
                 break
@@ -5723,11 +5783,19 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
                     continue
                 break
         live_max_play_lines = max_play_lines
+        sit_lines = (
+            _fit_lines(situation_line, sit_m, center_main_w, 2)
+            if situation_line else []
+        )
+        lp_lines = (
+            _fit_lines(play_text, play_m, center_main_w, max_play_lines)
+            if play_text else []
+        )
         center_gap = 1
         if clock_text:
             center_items.append(("time", clock_text))
-        if situation_line:
-            center_items.append(("sit", situation_line))
+        for ln in sit_lines:
+            center_items.append(("sit", ln))
         for ln in lp_lines:
             center_items.append(("play", ln))
 
@@ -5775,7 +5843,9 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     # Same ink-to-ink gap: name ↔ logo ↔ score (logos have uneven canvas pad).
     gap_name_logo = 10
     gap_logo_score = 10
-    gap_score_center = 8
+    # Score column edge to center column edge. The center column is already
+    # the reserved text width, so this is the only side slack.
+    gap_score_center = 12
     poss_pad = 4
     poss_icon = None
     away_has_ball = False
@@ -5937,6 +6007,14 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
 
     away_score_x = x
     if show_scores:
+        # Ball sits on the logo side of the score so the center pad stays
+        # the fixed gap and a possession flip does not move the digits.
+        if reserve_poss:
+            _clear_slot(x, poss_icon_w)
+            if paint_live and away_has_ball:
+                _paint_poss(x)
+            x += poss_icon_w + poss_pad
+        away_score_x = x
         if paint_live:
             _clear_slot(x, away_score_col)
             painter.setFont(score_font)
@@ -5946,16 +6024,10 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             else:
                 painter.setPen(QtGui.QColor("#FFFFFF"))
                 painter.drawText(score_draw_x, score_y, away_score)
-            # Timeouts centered on the reserved two-digit score column.
-            _paint_timeouts(away_score_x, away_score_col, game.get("away_timeouts"), away_color)
-        x += away_score_col
-        if reserve_poss:
-            x += poss_pad
-            _clear_slot(x, poss_icon_w)
-            if paint_live and away_has_ball:
-                _paint_poss(x)
-            x += poss_icon_w
-        x += gap_score_center
+            _paint_timeouts(
+                away_score_x, away_score_col, game.get("away_timeouts"), away_color,
+            )
+        x += away_score_col + gap_score_center
     else:
         away_score_x = x  # center starts immediately after logo gap
 
@@ -5982,6 +6054,7 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             live_rows = _live_center_rows(
                 h, time_m, sit_m, play_m, clock_text, sit_text, play_lines,
                 max_play_lines=live_max_play_lines,
+                sit_lines=[t for k, t in center_items if k == "sit"],
             )
         else:
             item_metrics = []
@@ -6004,6 +6077,7 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             next((t for k, t in center_items if k == "time"), "")
         )
         play_i = 0
+        sit_i = 0
         for i, (kind, text) in enumerate(center_items):
             if kind == "time":
                 painter.setFont(host.time_font)
@@ -6038,7 +6112,10 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
                 if kind == "time":
                     top, vis_ascent = live_rows["time"]
                 elif kind == "sit":
-                    top, vis_ascent = live_rows["sit"]
+                    _sit_slots = ("sit", "sit2")
+                    slot = _sit_slots[min(sit_i, len(_sit_slots) - 1)]
+                    sit_i += 1
+                    top, vis_ascent = live_rows[slot]
                 else:
                     _play_slots = ("play", "play2", "play3")
                     slot = _play_slots[min(play_i, len(_play_slots) - 1)]
@@ -6113,17 +6190,7 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     x += center_w
     if show_scores:
         x += gap_score_center
-        if reserve_poss:
-            _clear_slot(x, poss_icon_w)
-            if paint_live and home_has_ball:
-                _paint_poss(x)
-            x += poss_icon_w + poss_pad
-    else:
-        x += gap_logo_center
-
-    # Home score (live / final only)
-    home_score_x = x
-    if show_scores:
+        home_score_x = x
         if paint_live:
             _clear_slot(x, home_score_col)
             painter.setFont(score_font)
@@ -6133,11 +6200,20 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             else:
                 painter.setPen(QtGui.QColor("#FFFFFF"))
                 painter.drawText(score_draw_x, score_y, home_score)
-            _paint_timeouts(home_score_x, home_score_col, game.get("home_timeouts"), home_color)
-
-        x += home_score_col + gap_logo_score
+            _paint_timeouts(
+                home_score_x, home_score_col, game.get("home_timeouts"), home_color,
+            )
+        x += home_score_col
+        if reserve_poss:
+            x += poss_pad
+            _clear_slot(x, poss_icon_w)
+            if paint_live and home_has_ball:
+                _paint_poss(x)
+            x += poss_icon_w
+        x += gap_logo_score
     else:
-        x += 0  # already advanced logo-center gap above
+        x += gap_logo_center
+        home_score_x = x
 
     home_logo_x = x - home_lpad
     if paint_static and glow_all:
@@ -10475,6 +10551,46 @@ class NFLTicker(QtWidgets.QWidget):
         self._scroll_dbg_n_paints = 0
         self._scroll_dbg_n_paused = 0
 
+    def _rz_pulse_visible(self):
+        """True when an inside-the-10 lamp is on the main bar or a mirror.
+
+        Same intersection test as the scroll paint. Steady red-zone bars
+        (opponent's 20 through 11) are baked into the card and return False.
+        """
+        if getattr(self, "_rolled_up", False):
+            return False
+        entries = self._scroll_entries
+        metas = getattr(self, "_scroll_entry_meta", None) or []
+        if not entries or self._strip_w <= 0:
+            return False
+        if not any(_scroll_pulse_side(metas, i) for i in range(len(entries))):
+            return False
+        period = float(self._strip_w)
+        gap = float(self._card_gap or 0)
+        views = [(float(self.scroll_offset), float(self.width()))]
+        for mirror in getattr(self, "_mirrors", []) or []:
+            try:
+                if not mirror.isVisible():
+                    continue
+                views.append(
+                    (float(mirror.effective_scroll_offset()), float(mirror.width()))
+                )
+            except Exception:
+                continue
+        for offset, view_w in views:
+            if view_w <= 0:
+                continue
+            for lap in (0.0, period):
+                x = lap - offset
+                for i, (_img, cw) in enumerate(entries):
+                    cw = float(cw)
+                    if x + cw > 0.0 and x < view_w and _scroll_pulse_side(metas, i):
+                        return True
+                    x += cw + gap
+                    if x >= view_w:
+                        break
+        return False
+
     def _tick_scroll(self, _vsync=False):
         """Advance one frame. VBlank: fixed px/refresh + sync repaint (no catch-up)."""
         now_ms = self._elapsed.nsecsElapsed() / 1_000_000.0
@@ -10512,7 +10628,18 @@ class NFLTicker(QtWidgets.QWidget):
                 hitch_reason = "hover/space" if self.paused else "no-strip"
                 self._last_frame_ms = now_ms
                 self._scroll_dbg_note_tick(tick_dt, 0.0, paused=True, reason=hitch_reason)
-                self._repaint_mirrors(vsync=_vsync)
+                # self.paused (P/Space, hover, Follow) skips the scroll step.
+                # The same VBlank or QTimer clock keeps firing; repaint only
+                # while an inside-the-10 lamp is on screen so the sine keeps
+                # moving and a static pause does not gain a second timer.
+                if self.paused and self._rz_pulse_visible():
+                    if _vsync:
+                        self.repaint()
+                    else:
+                        self.update()
+                    self._repaint_mirrors(vsync=_vsync)
+                elif not self.paused:
+                    self._repaint_mirrors(vsync=_vsync)
                 return
 
             hitch_paused = False
