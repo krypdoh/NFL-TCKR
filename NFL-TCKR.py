@@ -1,7 +1,7 @@
 """
 Author: Paul R. Charovkine <krypdoh@gmail.com>
 Program: NFL-TCKR.py
-Date: 2026.12.06
+Date: 2026.12.07
 Copyright: 2026 Paul R. Charovkine
 
 Description:
@@ -12,7 +12,7 @@ league leaders. Data via ESPN public site API. Integrates with Windows AppBar
 for docked desktop reservation (same model as MLB-TCKR).
 """
 
-VERSION = "0.1.74"
+VERSION = "0.1.75"
 
 import ctypes
 from ctypes import wintypes
@@ -396,7 +396,29 @@ _LOGO_INK_CACHE = {}
 _FOOTBALL_CACHE = {}
 _IMAGE_CACHE_LOCK = threading.Lock()
 _FINAL_SUMMARY_CACHE = {}
+# Parsed final games. Rebuilt only when a game first flips to post (QB lines).
+_FINAL_PARSED_CACHE = {}
 _FINAL_SUMMARY_LOCK = threading.Lock()
+# Fields a caught-up play step restores to the live scoreboard situation.
+_PLAY_SNAP_KEYS = (
+    "status_detail", "down_distance", "ball_on", "last_play",
+    "possession_id", "is_red_zone", "is_fourth_down",
+    "away_score", "home_score",
+)
+# Summary enrichment the scoreboard-first partial does not carry. Keep the
+# prior values so a 5s poll does not blank QB / drive rows and rebuild the card.
+_SUMMARY_CARRY_KEYS = (
+    "away_qbs", "home_qbs", "drive_summary", "drive_plays",
+    "scoring_plays", "play_list_complete", "away_post", "home_post",
+)
+# Scoreboard-first partials often blank situation while the summary still has
+# it (or the reverse at quarter breaks). Carry like QB fields, then normalize
+# dead-ball breaks so possession / down do not flip across the same poll.
+_SITUATION_CARRY_KEYS = (
+    "down_distance", "ball_on", "possession_id",
+    "is_red_zone", "is_fourth_down",
+    "last_play", "last_play_id",
+)
 # No live games: poll the scoreboard slowly. Near kickoff, keep the normal interval.
 _IDLE_POLL_SECONDS = 60
 _KICKOFF_SOON_SECONDS = 10 * 60
@@ -1742,6 +1764,144 @@ def _ordinal_down(down):
     return {1: "1st", 2: "2nd", 3: "3rd", 4: "4th"}.get(d, "")
 
 
+def _period_clock_label(period):
+    """'2nd' / 'OT' from an ESPN play period object."""
+    if not isinstance(period, dict):
+        return ""
+    disp = (period.get("displayValue") or "").strip()
+    if disp and not disp.isdigit():
+        return disp
+    try:
+        n = int(period.get("number"))
+    except (TypeError, ValueError):
+        return disp
+    return {1: "1st", 2: "2nd", 3: "3rd", 4: "4th"}.get(n, "OT" if n > 4 else disp)
+
+
+def _play_clock_detail(raw):
+    """'8:43 - 2nd' from a drive play, or '' when the play has no clock."""
+    if not isinstance(raw, dict):
+        return ""
+    clock = raw.get("clock") if isinstance(raw.get("clock"), dict) else {}
+    shown = (clock.get("displayValue") or "").strip()
+    label = _period_clock_label(raw.get("period"))
+    if shown and label:
+        return f"{shown} - {label}"
+    return ""
+
+
+def _situation_is_useful(situation):
+    """True when a situation object has a down, spot, or last play.
+
+    Summary headers often include a situation key with none of those. That
+    must not replace the scoreboard situation.
+    """
+    if not isinstance(situation, dict) or not situation:
+        return False
+    if (situation.get("downDistanceText") or situation.get("shortDownDistanceText")
+            or situation.get("possessionText")):
+        return True
+    if _ordinal_down(situation.get("down")):
+        return True
+    last = situation.get("lastPlay")
+    if isinstance(last, dict) and (last.get("text") or last.get("id")):
+        return True
+    if isinstance(last, str) and last.strip():
+        return True
+    return False
+
+
+def _last_drive_play_raw(summary):
+    """Newest drive play dict, or None. Does not invent a play."""
+    drives = (summary or {}).get("drives") if isinstance(summary, dict) else None
+    if not isinstance(drives, dict):
+        return None
+    ordered = list(drives.get("previous") or [])
+    current = drives.get("current")
+    if isinstance(current, dict):
+        ordered.append(current)
+    for drive in reversed(ordered):
+        if not isinstance(drive, dict):
+            continue
+        for play in reversed(drive.get("plays") or []):
+            if isinstance(play, dict) and (play.get("text") or play.get("id")):
+                return play
+    return None
+
+
+def _fill_situation_from_play(sit, raw):
+    """Fill empty situation fields from a drive play's end state."""
+    if not isinstance(raw, dict) or not isinstance(sit, dict):
+        return sit
+    end = raw.get("end") if isinstance(raw.get("end"), dict) else {}
+    if not sit.get("last_play"):
+        text = (raw.get("text") or "").strip()
+        if text:
+            sit["last_play"] = text
+    if not sit.get("down_distance"):
+        dd = _clean_down_distance(
+            end.get("downDistanceText") or end.get("shortDownDistanceText") or ""
+        )
+        if dd:
+            sit["down_distance"] = dd
+            sit["is_fourth_down"] = _is_fourth_down(end, dd)
+    if not sit.get("ball_on"):
+        spot = (end.get("possessionText") or "").strip()
+        if spot:
+            sit["ball_on"] = spot
+    if not sit.get("possession_id"):
+        team = end.get("team") if isinstance(end.get("team"), dict) else {}
+        tid = str(team.get("id") or "")
+        if tid:
+            sit["possession_id"] = tid
+    if not sit.get("is_red_zone"):
+        try:
+            yte = int(end.get("yardsToEndzone"))
+        except (TypeError, ValueError):
+            yte = None
+        if yte is not None and 0 <= yte <= 20:
+            sit["is_red_zone"] = True
+    return sit
+
+
+def _fields_from_play(play):
+    """Card fields for one drive play. Omits anything the play does not carry."""
+    if not isinstance(play, dict):
+        return {}
+    fields = {}
+    text = (play.get("text") or "").strip()
+    if text:
+        fields["last_play"] = text
+    dd = _clean_down_distance(play.get("end_down") or "")
+    if dd:
+        fields["down_distance"] = dd
+        fields["is_fourth_down"] = bool(play.get("end_fourth"))
+    spot = (play.get("end_spot") or "").strip()
+    if spot:
+        fields["ball_on"] = spot
+    tid = str(play.get("end_team_id") or "")
+    if tid:
+        fields["possession_id"] = tid
+    clock = play.get("clock_detail") or ""
+    if clock:
+        fields["status_detail"] = clock
+    if play.get("end_yards_known"):
+        fields["is_red_zone"] = bool(play.get("end_red_zone"))
+    if play.get("away_score") is not None:
+        fields["away_score"] = str(play["away_score"])
+    if play.get("home_score") is not None:
+        fields["home_score"] = str(play["home_score"])
+    return fields
+
+
+def _newest_play_clock(plays):
+    for play in reversed(plays or []):
+        clock = (play or {}).get("clock_detail") or ""
+        if clock:
+            return clock
+    return ""
+
+
 def _competitor_lines(competitor):
     """Points by period from ESPN linescores, in order (Q1, Q2, …)."""
     vals = []
@@ -1764,30 +1924,104 @@ def _period_header(index):
     return f"{index - 3}OT"
 
 
+def _last_play_is_break(text):
+    """True for ESPN end-of-period last-play markers (not a live snap)."""
+    t = re.sub(r"\s+", " ", (text or "").strip().upper())
+    if not t:
+        return False
+    if t in (
+        "END GAME", "END OF GAME", "END QUARTER", "END OF QUARTER",
+        "END OF HALF", "END HALF",
+    ):
+        return True
+    return bool(re.match(
+        r"^END(\s+OF)?(\s+THE)?\s+(QUARTER|HALF|GAME)(\s+\d+)?$",
+        t,
+    ))
+
+
 def _break_heading(game):
     """Center heading when the period is over. Empty during live play.
 
     End of 1st / halftime / end of 3rd / final → END 1ST, HALFTIME, END 3RD, FINAL.
+    Two-minute warning is a dead-ball break too. When the board has no live
+    clock, last-play END QUARTER / END OF HALF markers also count — stale
+    possession must not win over those.
     """
     state = (game.get("state") or "").strip().lower()
+    detail = str(game.get("status_detail") or "")
     blob = " ".join([
-        str(game.get("status_detail") or ""),
+        detail,
         str(game.get("status") or ""),
     ]).lower().replace(".", " ")
     blob = re.sub(r"\s+", " ", blob).strip()
     if state == "post" or re.search(r"\bfinal\b", blob):
         return "FINAL"
-    if "halftime" in blob or "half time" in blob:
+    if "halftime" in blob or "half time" in blob or "end of half" in blob:
         return "HALFTIME"
-    match = re.search(r"end(?:\s+of)?(?:\s+the)?\s+(1st|2nd|3rd|4th)", blob)
+    if "two-minute warning" in blob or "two minute warning" in blob:
+        return "2 MIN WARN"
+    match = re.search(
+        r"end(?:\s+of)?(?:\s+the)?\s+(?:quarter\s+)?(1st|2nd|3rd|4th|1|2|3|4)\b",
+        blob,
+    )
+    if not match and not re.search(r"\d{1,2}:\d{2}", detail):
+        # Board still says "in" with no clock (common at quarter end); use
+        # last-play END QUARTER N / END OF HALF before a stale possession id.
+        lp = re.sub(r"\s+", " ", str(game.get("last_play") or "").lower())
+        if "end of half" in lp or re.search(r"\bend\s+half\b", lp):
+            return "HALFTIME"
+        match = re.search(
+            r"end(?:\s+of)?(?:\s+the)?\s+(?:quarter\s+)?(1st|2nd|3rd|4th|1|2|3|4)\b",
+            lp,
+        )
     if not match:
         return ""
     quarter = match.group(1).upper()
+    quarter = {"1": "1ST", "2": "2ND", "3": "3RD", "4": "4TH"}.get(
+        quarter, quarter,
+    )
     if quarter == "2ND":
         return "HALFTIME"
     if quarter == "4TH":
         return "FINAL"
     return f"END {quarter}"
+
+
+def _normalize_break_situation(game):
+    """Clear stale down / spot / possession ESPN leaves on dead-ball breaks."""
+    if not game or (game.get("state") or "") != "in":
+        return game
+    if not _break_heading(game):
+        return game
+    game["down_distance"] = ""
+    game["ball_on"] = ""
+    game["possession_id"] = ""
+    game["is_red_zone"] = False
+    game["is_fourth_down"] = False
+    return game
+
+
+def _possession_display_id(game):
+    """Team id for the live possession football, or '' when it must stay hidden.
+
+    Break headings (halftime, end of quarter, two-minute warning, final) and
+    last-play END QUARTER markers win over a stale ESPN possession id. A
+    possession with no ball spot is also hidden — same dead-ball case as the
+    halftime scoreboard (down left on the board, spot gone).
+    """
+    if not game or (game.get("state") or "") != "in":
+        return ""
+    if _break_heading(game):
+        return ""
+    if _last_play_is_break(game.get("last_play")):
+        return ""
+    poss = str(game.get("possession_id") or "").strip()
+    if not poss:
+        return ""
+    if not (game.get("ball_on") or "").strip():
+        return ""
+    return poss
 
 
 def _clock_seconds(status_detail):
@@ -1797,6 +2031,60 @@ def _clock_seconds(status_detail):
     if not match:
         return None
     return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def _period_sort_key(label):
+    """Quarter/OT order for comparing live clock details."""
+    text = (label or "").strip().lower()
+    if text in ("1st", "1"):
+        return 1
+    if text in ("2nd", "2"):
+        return 2
+    if text in ("3rd", "3"):
+        return 3
+    if text in ("4th", "4"):
+        return 4
+    if text.startswith("ot"):
+        return 5
+    return None
+
+
+def _clock_detail_progress(status_detail):
+    """Later-in-game sort key for '5:41 - 3rd'; None if not a running clock."""
+    text = (status_detail or "").strip()
+    match = re.search(
+        r"(?:(1st|2nd|3rd|4th|ot)\s+)?"
+        r"(\d{1,2}):(\d{2})"
+        r"(?:\s*-\s*(1st|2nd|3rd|4th|ot(?:\s*\d+)?))?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    quarter = (match.group(1) or match.group(4) or "").lower()
+    period = _period_sort_key(quarter)
+    if period is None:
+        return None
+    seconds = int(match.group(2)) * 60 + int(match.group(3))
+    return (period, -seconds)
+
+
+def _board_clock_covers_play(board, play_clock):
+    """True when scoreboard detail is newer/equal (or a period break)."""
+    board = (board or "").strip()
+    play_clock = (play_clock or "").strip()
+    if not board:
+        return False
+    if not play_clock or board == play_clock:
+        return True
+    board_prog = _clock_detail_progress(board)
+    play_prog = _clock_detail_progress(play_clock)
+    if board_prog is not None and play_prog is not None:
+        return board_prog >= play_prog
+    # Board left MM:SS form (halftime / end of period / etc.).
+    if board_prog is None and play_prog is not None:
+        return True
+    return False
 
 
 def _clock_under_two_minutes(status_detail):
@@ -2094,8 +2382,9 @@ def _possession_side(game):
     """('away'|'home', offense abbr, defense abbr) from possession_id.
 
     One side only. If both team ids equal the possession id, mark the away side.
+    Uses the same break / dead-ball rules as the possession football.
     """
-    poss = str(game.get("possession_id") or "")
+    poss = str(_possession_display_id(game) or "")
     if not poss:
         return None
     away_id = str(game.get("away_id") or "")
@@ -2275,7 +2564,7 @@ def _sit_word_color(game, clock_blue, settings):
         return RED_ZONE_COLOR
     if game.get("is_fourth_down"):
         return "#FFD700"
-    poss = str(game.get("possession_id") or "")
+    poss = str(_possession_display_id(game) or "")
     if poss:
         if poss == str(game.get("away_id") or ""):
             return get_team_color(game.get("away_name") or "", settings)
@@ -3071,6 +3360,7 @@ def _situation_fields(situation, status_type):
         "down_distance": "",
         "ball_on": "",
         "last_play": "",
+        "last_play_id": "",
         "possession_id": "",
         "clock": "",
         "period": "",
@@ -3106,6 +3396,7 @@ def _situation_fields(situation, status_type):
     last = situation.get("lastPlay") or {}
     if isinstance(last, dict):
         out["last_play"] = (last.get("text") or last.get("description") or "").strip()
+        out["last_play_id"] = str(last.get("id") or "")
     elif isinstance(last, str):
         out["last_play"] = last.strip()
 
@@ -3207,6 +3498,15 @@ def _compact_espn_play(raw):
         score_value = int(raw.get("scoreValue") or 0)
     except (TypeError, ValueError):
         score_value = 0
+    end_down = _ordinal_down(end.get("down"))
+    end_dd = (end.get("downDistanceText") or end.get("shortDownDistanceText") or "").strip()
+    try:
+        yte = end.get("yardsToEndzone")
+        yte = int(yte) if yte is not None and yte != "" else None
+    except (TypeError, ValueError):
+        yte = None
+    away_score = raw.get("awayScore")
+    home_score = raw.get("homeScore")
     return {
         "id": pid,
         "text": (raw.get("text") or "").strip(),
@@ -3219,6 +3519,14 @@ def _compact_espn_play(raw):
         "team_id": str(team.get("id") or ""),
         "start_team_id": str(start_team.get("id") or ""),
         "end_team_id": str(end_team.get("id") or ""),
+        "end_down": end_dd,
+        "end_spot": (end.get("possessionText") or "").strip(),
+        "end_fourth": end_down == "4th" or (end_dd or "").lower().startswith("4th"),
+        "end_red_zone": (yte is not None and 0 <= yte <= 20),
+        "end_yards_known": yte is not None,
+        "clock_detail": _play_clock_detail(raw),
+        "away_score": None if away_score is None or away_score == "" else str(away_score),
+        "home_score": None if home_score is None or home_score == "" else str(home_score),
     }
 
 
@@ -3789,8 +4097,11 @@ def _parse_event(event, summary=None):
         header_comps = ((summary.get("header") or {}).get("competitions") or [])
         if header_comps:
             hcomp = header_comps[0]
-            if hcomp.get("situation"):
-                situation = dict(hcomp.get("situation") or {})
+            # Header situation is often missing or empty on the summary.
+            # Keep the scoreboard situation unless the summary one is real.
+            hsit = hcomp.get("situation")
+            if _situation_is_useful(hsit):
+                situation = dict(hsit)
                 for key in ("homeTimeouts", "awayTimeouts"):
                     if situation.get(key) is None and board_situation.get(key) is not None:
                         situation[key] = board_situation.get(key)
@@ -3806,6 +4117,12 @@ def _parse_event(event, summary=None):
                     a["record"] = bits["record"]
 
     sit = _situation_fields(situation, stype)
+    drives = (summary or {}).get("drives") if isinstance(summary, dict) else None
+    play_list_complete = isinstance(drives, dict) and bool(
+        drives.get("current") or drives.get("previous")
+    )
+    if play_list_complete:
+        _fill_situation_from_play(sit, _last_drive_play_raw(summary))
     if not sit["last_play"] and summary:
         sit["last_play"] = _last_play_from_drives(summary)
     drive_summary = _drive_summary_line(summary) if summary else ""
@@ -3896,7 +4213,7 @@ def _parse_event(event, summary=None):
         away_post = _parse_postgame_leaders(players, a["id"], a["abbr"], a["full"])
         home_post = _parse_postgame_leaders(players, h["id"], h["abbr"], h["full"])
 
-    return {
+    out = {
         "game_id": str(event.get("id") or comp.get("id") or ""),
         "state": state,  # pre / in / post
         "status": status_name,
@@ -3920,6 +4237,7 @@ def _parse_event(event, summary=None):
         "down_distance": sit["down_distance"],
         "ball_on": sit["ball_on"],
         "last_play": sit["last_play"],
+        "last_play_id": sit.get("last_play_id") or "",
         "drive_summary": drive_summary,
         "possession_id": sit["possession_id"],
         "is_red_zone": bool(sit.get("is_red_zone")),
@@ -3935,7 +4253,9 @@ def _parse_event(event, summary=None):
         "start": start,
         "scoring_plays": scoring_plays,
         "drive_plays": drive_plays,
+        "play_list_complete": play_list_complete,
     }
+    return _normalize_break_situation(out)
 
 
 def _empty_post_leaders():
@@ -4764,94 +5084,165 @@ def _next_kickoff_card(game, rotate_index=0):
     }
 
 
-def fetch_nfl_games(settings=None):
+def _event_state(event):
+    return ((event.get("status") or {}).get("type") or {}).get("state") or ""
+
+
+def _overlay_board_score(game, event):
+    """Copy scoreboard score/lines onto a cached final without re-parsing it."""
+    g = dict(game)
+    comp = (event.get("competitions") or [{}])[0]
+    for c in comp.get("competitors") or []:
+        side = "home" if c.get("homeAway") == "home" else "away"
+        if c.get("score") is not None:
+            g[f"{side}_score"] = c.get("score") or "0"
+        lines = _competitor_lines(c)
+        if lines:
+            g[f"{side}_lines"] = lines
+    return g
+
+
+def _fetch_summaries(event_ids):
+    """Serial summary GETs. One worker so a scroll frame can run between parses."""
+    summaries = {}
+    if not event_ids:
+        return summaries
+
+    def _one(eid):
+        try:
+            data = _http_get(ESPN_SUMMARY, params={"event": eid})
+            time.sleep(0)
+            return eid, data
+        except Exception as ex:
+            print(f"[ESPN] summary {eid} failed: {ex}")
+            return eid, None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        futs = [pool.submit(_one, eid) for eid in event_ids]
+        for fut in as_completed(futs):
+            eid, sm = fut.result()
+            if sm:
+                summaries[eid] = sm
+    return summaries
+
+
+def fetch_nfl_games(settings=None, on_live=None):
     """Fetch scoreboard; enrich in-progress (and finals) with summary for QB/last play.
+
+    Live games are parsed from the scoreboard and handed to ``on_live`` before
+    any summary or final-game work. Finals are downloaded once and the parsed
+    card is reused.
 
     Returns (games, league_leaders, standings, next_kickoff).
     """
     settings = settings or get_settings()
     data = _http_get(ESPN_SCOREBOARD)
     events = data.get("events") or []
-    standings = (
-        _fetch_division_standings()
-        if settings.get("standings_when_idle", True)
-        else _empty_standings()
-    )
     if not events:
+        standings = (
+            _fetch_division_standings()
+            if settings.get("standings_when_idle", True)
+            else _empty_standings()
+        )
         leaders = _build_league_leaders(settings, data if isinstance(data, dict) else {})
         return [], leaders, standings, None
 
-    # Live games need a fresh summary every poll (QB line, last play).
-    # Finals are fetched once and reused. Scheduled games stay on the scoreboard.
-    need_summary = []
-    for e in events:
-        st = ((e.get("status") or {}).get("type") or {}).get("state")
-        eid = str(e.get("id"))
-        if st == "in":
-            need_summary.append(eid)
-        elif st == "post":
-            with _FINAL_SUMMARY_LOCK:
-                if eid not in _FINAL_SUMMARY_CACHE:
-                    need_summary.append(eid)
+    live_events = [e for e in events if _event_state(e) == "in"]
+    post_events = [e for e in events if _event_state(e) == "post"]
+    pre_events = [e for e in events if _event_state(e) not in ("in", "post")]
+    live_only = bool(settings.get("live_games_only"))
+    # While a live game is on a live-only slate, finals are not shown.
+    skip_rest = live_only and bool(live_events)
+    want_finals = (not skip_rest) and bool(settings.get("include_final_games", True))
+    want_pre = not skip_rest
 
-    summaries = {}
-    if need_summary:
-        def _one(eid):
-            try:
-                data = _http_get(ESPN_SUMMARY, params={"event": eid})
-                # json parse holds the GIL; yield so a scroll frame can run
-                # before the next summary.
-                time.sleep(0)
-                return eid, data
-            except Exception as ex:
-                print(f"[ESPN] summary {eid} failed: {ex}")
-                return eid, None
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            futs = [pool.submit(_one, eid) for eid in need_summary]
-            for fut in as_completed(futs):
-                eid, sm = fut.result()
-                if sm:
-                    summaries[eid] = sm
-
-    for e in events:
-        eid = str(e.get("id"))
-        st = ((e.get("status") or {}).get("type") or {}).get("state")
-        sm = summaries.get(eid)
-        if st == "post" and sm is not None:
-            with _FINAL_SUMMARY_LOCK:
-                _FINAL_SUMMARY_CACHE[eid] = sm
-
-    games = []
-    for e in events:
-        eid = str(e.get("id"))
-        st = ((e.get("status") or {}).get("type") or {}).get("state")
-        summary = summaries.get(eid)
-        if summary is None and st == "post":
-            with _FINAL_SUMMARY_LOCK:
-                summary = _FINAL_SUMMARY_CACHE.get(eid)
-        g = _parse_event(e, summary)
+    # Scoreboard situation is enough for the clock and down. Do not wait on
+    # the summary (its header situation is often empty) or on final games.
+    live_games = []
+    for e in live_events:
+        g = _parse_event(e, None)
         if g:
-            games.append(g)
+            live_games.append(g)
+    if on_live and live_games:
+        try:
+            on_live([dict(g) for g in live_games])
+        except Exception as ex:
+            _dbg(f"live apply failed: {ex}")
+
+    need_summary = [str(e.get("id")) for e in live_events]
+    if want_finals:
+        with _FINAL_SUMMARY_LOCK:
+            for e in post_events:
+                eid = str(e.get("id"))
+                if eid not in _FINAL_PARSED_CACHE and eid not in _FINAL_SUMMARY_CACHE:
+                    need_summary.append(eid)
+    summaries = _fetch_summaries(need_summary)
+
+    refreshed = []
+    for e in live_events:
+        eid = str(e.get("id"))
+        sm = summaries.get(eid)
+        if not sm:
+            prev = next((g for g in live_games if g.get("game_id") == eid), None)
+            if prev:
+                refreshed.append(prev)
+                _dbg(f"parsed {_abbrev_game(prev)}")
+            continue
+        g = _parse_event(e, sm)
+        if g:
+            refreshed.append(g)
+            _dbg(f"parsed {_abbrev_game(g)}")
+    live_games = refreshed
+
+    finals = []
+    if want_finals:
+        for e in post_events:
+            eid = str(e.get("id"))
+            with _FINAL_SUMMARY_LOCK:
+                cached = _FINAL_PARSED_CACHE.get(eid)
+            if cached is not None:
+                finals.append(_overlay_board_score(cached, e))
+                continue
+            sm = summaries.get(eid)
+            if sm is None:
+                with _FINAL_SUMMARY_LOCK:
+                    sm = _FINAL_SUMMARY_CACHE.get(eid)
+            g = _parse_event(e, sm)
+            if not g:
+                continue
+            if sm is not None:
+                with _FINAL_SUMMARY_LOCK:
+                    _FINAL_SUMMARY_CACHE[eid] = sm
+                    _FINAL_PARSED_CACHE[eid] = g
+            finals.append(g)
             _dbg(f"parsed {_abbrev_game(g)}")
 
-    # Filter by settings
+    pres = []
+    if want_pre:
+        for e in pre_events:
+            g = _parse_event(e, None)
+            if g:
+                pres.append(g)
+                _dbg(f"parsed {_abbrev_game(g)}")
+
+    # Standings cards are idle-only. Don't open that request ahead of a live card.
+    if live_games or not settings.get("standings_when_idle", True):
+        standings = _STANDINGS_CACHE.get("data") or _empty_standings()
+    else:
+        standings = _fetch_division_standings()
     leaders = _build_league_leaders(settings, data)
-    next_ko = _next_kickoff_game(games)
-    live = [g for g in games if g["state"] == "in"]
-    if settings.get("live_games_only") and live:
-        _dbg(f"slate: live_only → {len(live)} game(s)")
-        return live, leaders, standings, next_ko
-    out = []
-    for g in games:
-        if g["state"] == "in":
-            out.append(g)
-        elif g["state"] == "post" and settings.get("include_final_games", True):
-            out.append(g)
-        elif g["state"] == "pre" and settings.get("include_scheduled_games", True):
-            out.append(g)
+    catalog = live_games + finals + pres
+    next_ko = _next_kickoff_game(catalog)
+    if live_only and live_games:
+        _dbg(f"slate: live_only → {len(live_games)} game(s)")
+        return live_games, leaders, standings, next_ko
+    out = list(live_games)
+    if settings.get("include_final_games", True):
+        out.extend(finals)
+    if settings.get("include_scheduled_games", True):
+        out.extend(pres)
     _dbg(
-        f"slate: showing {len(out)}/{len(games)} "
+        f"slate: showing {len(out)}/{len(catalog)} "
         f"(pre={sum(1 for g in out if g['state']=='pre')} "
         f"in={sum(1 for g in out if g['state']=='in')} "
         f"post={sum(1 for g in out if g['state']=='post')})"
@@ -5140,6 +5531,15 @@ def _draw_logo_white_glow(painter, x, y, pixmap):
     painter.drawImage(x, y, pixmap)
 
 
+def _timeout_mark_row(score_x, score_w, mark_w, gap):
+    """Left edge and width of the three timeout dashes, centered on the score column."""
+    mark_w = max(4, int(mark_w))
+    gap = int(gap)
+    row_w = 3 * mark_w + 2 * gap
+    x0 = int(score_x + (score_w - row_w) / 2)
+    return x0, row_w, mark_w
+
+
 def _draw_timeout_bars(painter, score_x, score_w, y, remaining, bar_h, gap, mark_w,
                        color=None):
     """One row of three timeout dashes under a score. Filled = left, blank = used.
@@ -5154,9 +5554,7 @@ def _draw_timeout_bars(painter, score_x, score_w, y, remaining, bar_h, gap, mark
     except (TypeError, ValueError):
         return
     left = max(0, min(3, left))
-    mark_w = max(4, int(mark_w))
-    row_w = 3 * mark_w + 2 * gap
-    x0 = int(score_x + (score_w - row_w) / 2)
+    x0, _row_w, mark_w = _timeout_mark_row(score_x, score_w, mark_w, gap)
     yy = int(y)
     fill = QtGui.QColor(color) if color is not None else QtGui.QColor("#FFFFFF")
     used = QtGui.QColor(fill)
@@ -5219,9 +5617,14 @@ def _game_visual_key(game, qb_rotate_index, settings):
     show_qb = settings.get("show_qb_stats", True)
     show_lp = settings.get("show_last_play", True)
     show_drive = settings.get("show_drive_summary", False)
+    state = game.get("state")
+    # Break cards paint the linescore heading, not down / play / football.
+    # Fingerprint only what is drawn so a stale dd/poss flip cannot reinstall.
+    heading = _break_heading(game) if state in ("in", "post") else ""
+    live_sit = state == "in" and not heading
     return (
         game.get("game_id"),
-        game.get("state"),
+        state,
         game.get("away_id"),
         game.get("home_id"),
         game.get("away_name"),
@@ -5230,25 +5633,28 @@ def _game_visual_key(game, qb_rotate_index, settings):
         game.get("home_score"),
         tuple(game.get("away_lines") or ()),
         tuple(game.get("home_lines") or ()),
-        game.get("down_distance"),
-        game.get("ball_on"),
-        game.get("last_play"),
-        game.get("drive_summary"),
+        (game.get("down_distance") or "") if live_sit else "",
+        (game.get("ball_on") or "") if live_sit else "",
+        # Only fingerprint rows that are actually painted; summary-only fields
+        # blanked by a scoreboard-first partial must not force a reinstall.
+        (game.get("last_play") or "") if (show_lp and live_sit) else "",
+        (game.get("drive_summary") or "") if (show_drive and live_sit) else "",
         game.get("status_detail"),
+        heading,
         game.get("kickoff"),
         game.get("kickoff_day"),
         _pregame_kickoff_label(game, qb_rotate_index)
-        if game.get("state") == "pre" else "",
+        if state == "pre" else "",
         game.get("broadcast"),
         game.get("spread"),
         game.get("total"),
         _pregame_odds_label(game, qb_rotate_index)
-        if game.get("state") == "pre" else "",
+        if state == "pre" else "",
         game.get("away_record"),
         game.get("home_record"),
-        game.get("possession_id"),
-        bool(game.get("is_red_zone")),
-        bool(game.get("is_fourth_down")),
+        _possession_display_id(game) if live_sit else "",
+        bool(game.get("is_red_zone")) if live_sit else False,
+        bool(game.get("is_fourth_down")) if live_sit else False,
         game.get("away_timeouts"),
         game.get("home_timeouts"),
         bool(show_lp),
@@ -5840,36 +6246,33 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             center_items.append((center_kind, center_main))
 
     pad = 8
-    # Same ink-to-ink gap: name ↔ logo ↔ score (logos have uneven canvas pad).
+    # Name ↔ logo stays the ink-to-ink gap. Logo ↔ score column is tighter
+    # (logos have uneven canvas pad). Possession no longer sits in that gap.
     gap_name_logo = 10
-    gap_logo_score = 10
+    gap_logo_score = 6
     # Score column edge to center column edge. The center column is already
     # the reserved text width, so this is the only side slack.
     gap_score_center = 12
-    poss_pad = 4
     poss_icon = None
     away_has_ball = False
     home_has_ball = False
-    # Always reserve both icon slots on a live card so a possession flip
-    # does not change the width or force a full rebuild.
+    # Live only. The icon is painted under that team's timeout dashes, so a
+    # possession flip does not change card width. Pregame, final, and dead-ball
+    # breaks (halftime / end of quarter / two-minute warning) draw none.
     reserve_poss = bool(show_poss and state == "in")
     if reserve_poss:
         poss_icon = get_football_icon(max(12, int(h * 0.26)))
-        poss_id = str(game.get("possession_id") or "")
+        poss_id = _possession_display_id(game)
         away_has_ball = bool(poss_id) and poss_id == str(game.get("away_id"))
         home_has_ball = bool(poss_id) and poss_id == str(game.get("home_id"))
-    poss_icon_w = poss_icon.width() if poss_icon is not None else 0
-    poss_slot = (poss_pad + poss_icon_w) if reserve_poss else 0
-    away_inside = poss_slot
-    home_inside = poss_slot
-    # Pregame: no score digits — logo sits closer to kickoff/vs center
-    gap_logo_center = gap_logo_score if not show_scores else gap_logo_score
+    # Pregame has no score column; use the same logo gap as live and final.
+    gap_logo_center = gap_logo_score
 
     if show_scores:
         total_w = (
             pad + away_block + gap_name_logo + away_vis_w + gap_logo_score
-            + away_score_col + away_inside + gap_score_center + center_main_w
-            + gap_score_center + home_inside + home_score_col + gap_logo_score
+            + away_score_col + gap_score_center + center_main_w
+            + gap_score_center + home_score_col + gap_logo_score
             + home_vis_w + gap_name_logo + home_block + pad
         )
     else:
@@ -5894,12 +6297,19 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
 
     def _clear_slot(rx, rw):
-        """Drop previous overlay pixels in a reserved column (full bar height)."""
-        if layer != "overlay" or rw <= 0:
+        """Erase a reserved column before live overlay ink (full bar height).
+
+        Overlay stamps copy the base then redraw scores / center / timeouts.
+        Without a hard erase, a longer prior situation (GOAL LINE wrap) leaves
+        glyphs under the new string — the every-poll double-text glitch.
+        CompositionMode_Source + transparent is more reliable than Clear on
+        premultiplied ARGB across Windows GPUs.
+        """
+        if layer == "base" or rw <= 0:
             return
         painter.save()
-        painter.setCompositionMode(QtGui.QPainter.CompositionMode_Clear)
-        painter.fillRect(QtCore.QRectF(rx, 0, rw, h), QtCore.Qt.transparent)
+        painter.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+        painter.fillRect(QtCore.QRectF(rx, 0, rw, h), QtGui.QColor(0, 0, 0, 0))
         painter.restore()
 
     paint_static = layer != "overlay"
@@ -5989,14 +6399,6 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     if timeout_y + to_bar_h > h - 1:
         timeout_y = max(0, h - 1 - to_bar_h)
 
-    def _paint_poss(ix):
-        iy = int(round(score_y - score_cap / 2.0 - poss_icon.height() / 2.0))
-        iy = max(0, min(h - poss_icon.height(), iy))
-        if glow_all:
-            _draw_icon_glow(painter, ix, iy, poss_icon)
-        else:
-            painter.drawImage(ix, iy, poss_icon)
-
     def _paint_timeouts(score_x, score_w, remaining, color):
         if state != "in":
             return
@@ -6005,15 +6407,94 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             to_mark_w, color,
         )
 
+    def _paint_poss_under(score_x, score_w, has_ball, side):
+        """Football centered on this team's timeout dashes, just beneath them.
+
+        Only the offense is drawn. The icon keeps its normal size unless it
+        would cover the dashes, the score, the logo, the name/QB column, or
+        the center text (down and distance). Then it nudges down off the
+        dashes or scales just enough to clear them.
+        """
+        if not (
+            paint_live and has_ball and poss_icon is not None
+            and not poss_icon.isNull()
+        ):
+            return
+        row_x, row_w, _mw = _timeout_mark_row(score_x, score_w, to_mark_w, to_gap)
+        icon = poss_icon
+        nudge = 1
+        ix = iy = 0
+        glyph_top = int(score_y - score_cap) - 1
+        glyph_h = max(1, int(timeout_y) - glyph_top)
+        blockers = [
+            QtCore.QRect(int(score_x), glyph_top, int(score_w), glyph_h),
+        ]
+        if side == "away":
+            blockers.append(QtCore.QRect(
+                int(away_logo_x + away_lpad),
+                int(away_logo_y + away_tpad),
+                max(1, int(away_vis_w)),
+                max(1, int(away_vis_h)),
+            ))
+            blockers.append(QtCore.QRect(int(pad), 0, int(away_block), int(h)))
+            blockers.append(QtCore.QRect(
+                int(score_x + score_w + gap_score_center),
+                0,
+                max(1, int(center_main_w)),
+                int(h),
+            ))
+        else:
+            logo_left = int(score_x + score_w + gap_logo_score)
+            blockers.append(QtCore.QRect(
+                logo_left,
+                int(home_logo_y + home_tpad),
+                max(1, int(home_vis_w)),
+                max(1, int(home_vis_h)),
+            ))
+            blockers.append(QtCore.QRect(
+                logo_left + int(home_vis_w) + int(gap_name_logo),
+                0,
+                int(home_block) + int(pad),
+                int(h),
+            ))
+            blockers.append(QtCore.QRect(
+                int(center_left), 0, max(1, int(center_w)), int(h),
+            ))
+        dots = QtCore.QRect(int(row_x), int(timeout_y), int(row_w), int(to_bar_h))
+        for _attempt in range(6):
+            iy = int(timeout_y + to_bar_h + nudge)
+            room = (h - 1) - iy
+            if room < 8:
+                return
+            if icon.height() > room:
+                icon = icon.scaled(
+                    room, room,
+                    QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+                )
+            ix = int(round(row_x + (row_w - icon.width()) / 2.0))
+            rect = QtCore.QRect(ix, iy, max(1, icon.width()), max(1, icon.height()))
+            hit = dots if rect.intersects(dots) else None
+            if hit is None:
+                hit = next((b for b in blockers if rect.intersects(b)), None)
+            if hit is None:
+                break
+            if hit is dots or hit.bottom() <= int(timeout_y + to_bar_h):
+                nudge += 2
+                continue
+            nxt = max(8, icon.width() - 2)
+            if nxt >= icon.width():
+                break
+            icon = icon.scaled(
+                nxt, nxt,
+                QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+            )
+        if glow_all:
+            _draw_icon_glow(painter, ix, iy, icon)
+        else:
+            painter.drawImage(ix, iy, icon)
+
     away_score_x = x
     if show_scores:
-        # Ball sits on the logo side of the score so the center pad stays
-        # the fixed gap and a possession flip does not move the digits.
-        if reserve_poss:
-            _clear_slot(x, poss_icon_w)
-            if paint_live and away_has_ball:
-                _paint_poss(x)
-            x += poss_icon_w + poss_pad
         away_score_x = x
         if paint_live:
             _clear_slot(x, away_score_col)
@@ -6027,6 +6508,9 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             _paint_timeouts(
                 away_score_x, away_score_col, game.get("away_timeouts"), away_color,
             )
+            _paint_poss_under(
+                away_score_x, away_score_col, away_has_ball, "away",
+            )
         x += away_score_col + gap_score_center
     else:
         away_score_x = x  # center starts immediately after logo gap
@@ -6036,7 +6520,10 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
     center_w = center_main_w
     # Live clock/down/play is the overlay. Linescore and pregame stay on the base.
     live_center = state == "in" and not linescore
-    if live_center:
+    # Always wipe the full center column before any live situation ink so a
+    # 1-line → 2-line GOAL LINE wrap (or a stamp over a prior stamp) cannot
+    # leave old red glyphs under the new string.
+    if live_center and paint_live:
         _clear_slot(center_left, center_w)
     draw_center = paint_live if live_center else paint_static
 
@@ -6203,14 +6690,10 @@ def build_game_card(host, game, qb_rotate_index=0, layer="full", target=None):
             _paint_timeouts(
                 home_score_x, home_score_col, game.get("home_timeouts"), home_color,
             )
-        x += home_score_col
-        if reserve_poss:
-            x += poss_pad
-            _clear_slot(x, poss_icon_w)
-            if paint_live and home_has_ball:
-                _paint_poss(x)
-            x += poss_icon_w
-        x += gap_logo_score
+            _paint_poss_under(
+                home_score_x, home_score_col, home_has_ball, "home",
+            )
+        x += home_score_col + gap_logo_score
     else:
         x += gap_logo_center
         home_score_x = x
@@ -8619,6 +9102,13 @@ class NFLTicker(QtWidgets.QWidget):
         self._seen_scoring_ids = set()  # "gameId:playId" already observed
         self._seen_big_play_ids = set()  # same key; one banner per play
         self._seeded_games = set()  # game_ids whose existing plays were seeded (no flash)
+        self._seen_drive_ids = {}  # game_id -> set of play ids already surfaced
+        self._play_steps = {}  # game_id -> [play, ...] still to show
+        self._play_snap = {}  # game_id -> scoreboard situation after the queue
+        self._play_shown = {}  # game_id -> fields currently on the card
+        self._board_clock = {}  # game_id -> last raw scoreboard clock string
+        # Play-snap clock kept only while the scoreboard is stuck behind a new play.
+        self._play_clock_override = {}  # game_id -> play clock detail
         self._elapsed = QtCore.QElapsedTimer()
         self._elapsed.start()
         self._alert_timer = QtCore.QTimer(self)
@@ -8744,6 +9234,11 @@ class NFLTicker(QtWidgets.QWidget):
         self.update_timer.timeout.connect(self.refresh_games)
         if not _cli_test:
             self.update_timer.start(int(self.settings.get("update_interval", 15)) * 1000)
+
+        # Walk drive plays that arrived between polls. Shorter than the poll.
+        self._play_timer = QtCore.QTimer(self)
+        self._play_timer.setInterval(800)
+        self._play_timer.timeout.connect(self._tick_play_steps)
 
         self.qb_timer = QtCore.QTimer(self)
         self.qb_timer.timeout.connect(self._rotate_qb)
@@ -9198,15 +9693,31 @@ class NFLTicker(QtWidgets.QWidget):
         self._pending_fetch = False
         settings = dict(self.settings)
 
+        thread = _SlateThread(lambda: None)
+
         def worker():
             payload = {
                 "gen": gen,
                 "fetch": True,
+                "partial": False,
                 "error": None,
                 "games": None,
             }
+
+            def on_live(games):
+                # Scoreboard situation only. Summary and finals are still in flight.
+                thread.result_ready.emit({
+                    "gen": gen,
+                    "fetch": True,
+                    "partial": True,
+                    "error": None,
+                    "games": games,
+                })
+
             try:
-                games, leaders, standings, next_ko = fetch_nfl_games(settings)
+                games, leaders, standings, next_ko = fetch_nfl_games(
+                    settings, on_live=on_live,
+                )
                 payload["games"] = games
                 payload["league_leaders"] = leaders
                 payload["standings"] = standings
@@ -9215,7 +9726,7 @@ class NFLTicker(QtWidgets.QWidget):
                 payload["error"] = str(e)
             return payload
 
-        thread = _SlateThread(worker)
+        thread._fn = worker
         self._slate_threads.append(thread)
         thread.result_ready.connect(self._on_slate, QtCore.Qt.QueuedConnection)
         thread.finished.connect(lambda t=thread: self._drop_slate_thread(t))
@@ -9228,9 +9739,93 @@ class NFLTicker(QtWidgets.QWidget):
             pass
         thread.deleteLater()
 
+    def _on_partial_slate(self, payload):
+        """Install the scoreboard situation before summary and final-game work.
+
+        Scoreboard-first partials omit summary QB/drive fields; those are carried
+        forward in `_merge_partial_live` so `_publish_strip` sees the same visual
+        fingerprint and skips rebuild/install when the live card is unchanged.
+        While ordered play steps are in flight, `_reapply_shown_plays` keeps the
+        stepped situation as the single on-screen owner.
+        """
+        if payload.get("gen") != self._job_gen or payload.get("error"):
+            return
+        self._merge_partial_live(payload.get("games") or [])
+        self._publish_strip()
+
+    def _carry_summary_fields(self, fresh, prior):
+        """Keep summary-only card fields across a scoreboard-first partial."""
+        if not prior:
+            return _normalize_break_situation(fresh)
+        for key in _SUMMARY_CARRY_KEYS:
+            new_val = fresh.get(key)
+            old_val = prior.get(key)
+            if old_val in (None, "", [], (), {}):
+                continue
+            if new_val in (None, "", [], (), {}):
+                fresh[key] = old_val
+            elif key.endswith("_qbs") and not new_val and old_val:
+                fresh[key] = old_val
+        # Situation can blank on the scoreboard-first pass the same way QB
+        # rows do; carry prior ink so the fingerprint stays put. Break
+        # normalization afterward drops stale possession at halftime.
+        for key in _SITUATION_CARRY_KEYS:
+            new_val = fresh.get(key)
+            old_val = prior.get(key)
+            if old_val in (None, "", [], (), {}):
+                continue
+            if new_val in (None, "", [], (), {}):
+                fresh[key] = old_val
+        if not (fresh.get("last_play") or "").strip() and (prior.get("last_play") or "").strip():
+            fresh["last_play"] = prior.get("last_play")
+        return _normalize_break_situation(fresh)
+
+    def _merge_partial_live(self, live_games):
+        if not live_games:
+            return
+        by_id = {str(g.get("game_id") or ""): g for g in live_games}
+        prior_by_id = {
+            str(g.get("game_id") or ""): g for g in (self.games or [])
+        }
+        if not self.games:
+            merged = [_normalize_break_situation(g) for g in live_games]
+        else:
+            merged = []
+            seen = set()
+            for g in self.games:
+                gid = str(g.get("game_id") or "")
+                if gid in by_id:
+                    merged.append(self._carry_summary_fields(by_id[gid], g))
+                    seen.add(gid)
+                elif g.get("state") == "in":
+                    continue
+                else:
+                    merged.append(g)
+            for g in live_games:
+                gid = str(g.get("game_id") or "")
+                if gid not in seen:
+                    merged.append(self._carry_summary_fields(g, prior_by_id.get(gid)))
+        # Note raw board clocks before play-step reapply overwrites status_detail.
+        noted = {}
+        for g in merged:
+            gid = str(g.get("game_id") or "")
+            if g.get("state") == "in" and gid:
+                noted[gid] = self._note_board_clock(g)
+        self._reapply_shown_plays(merged)
+        for g in merged:
+            gid = str(g.get("game_id") or "")
+            if gid in noted:
+                prev_board, board = noted[gid]
+                self._apply_frozen_clock(g, prev_board=prev_board, board=board)
+            _normalize_break_situation(g)
+        self.games = merged
+
     @_gui_timed("slate-apply", min_ms=3.0)
     def _on_slate(self, payload):
         """Swap in a strip that was already painted. Scroll keeps using the old one until then."""
+        if payload.get("partial"):
+            self._on_partial_slate(payload)
+            return
         stale = payload.get("gen") != self._job_gen
         self._worker_busy = False
         if payload.get("error"):
@@ -9238,6 +9833,9 @@ class NFLTicker(QtWidgets.QWidget):
         if not stale and not payload.get("error"):
             games = payload.get("games") or []
             self._detect_scoring_alerts(games)
+            self._reconcile_drive_plays(games)
+            for g in games:
+                _normalize_break_situation(g)
             self.games = games
             self._league_leaders = payload.get("league_leaders") or _empty_league_leaders()
             self._standings = payload.get("standings") or _empty_standings()
@@ -9742,6 +10340,235 @@ class NFLTicker(QtWidgets.QWidget):
         ms = _poll_interval_ms(self.settings, games)
         self.update_timer.setInterval(ms)
         self.update_timer.start()
+
+    def _find_loaded_game(self, gid):
+        gid = str(gid or "")
+        for g in self.games or []:
+            if str(g.get("game_id") or "") == gid:
+                return g
+        return None
+
+    def _play_queue_busy(self, gid):
+        return bool(self._play_steps.get(gid)) or gid in self._play_snap
+
+    def _reapply_shown_plays(self, games):
+        """Keep the stepped situation on screen while the play queue is busy.
+
+        Slate payloads (partial or full) always bring the latest scoreboard
+        situation. During ordered play-steps that situation can be ahead of or
+        behind the play currently painted; re-applying `_play_shown` makes the
+        play-step path the sole owner until the queue drains, so a same-play
+        poll cannot flash a second down-and-distance over the card.
+        """
+        for g in games or []:
+            gid = str(g.get("game_id") or "")
+            shown = self._play_shown.get(gid)
+            if shown and self._play_queue_busy(gid):
+                g.update(shown)
+            _normalize_break_situation(g)
+
+    def _note_board_clock(self, game):
+        """Record raw scoreboard detail before play paint can overwrite it.
+
+        Returns (previous_board, current_board).
+        """
+        gid = str(game.get("game_id") or "")
+        if not gid:
+            return "", ""
+        prev = (self._board_clock.get(gid) or "").strip()
+        incoming = (game.get("status_detail") or "").strip()
+        if incoming:
+            self._board_clock[gid] = incoming
+            return prev, incoming
+        return prev, prev
+
+    def _stamp_resolved_clock(self, game):
+        """Write override or board clock onto the card when play-steps are idle."""
+        gid = str(game.get("game_id") or "")
+        if not gid or self._play_queue_busy(gid):
+            return
+        override = self._play_clock_override.get(gid)
+        if override:
+            game["status_detail"] = override
+            return
+        board = (self._board_clock.get(gid) or "").strip()
+        if board:
+            game["status_detail"] = board
+
+    def _apply_frozen_clock(
+        self,
+        game,
+        play_clock="",
+        *,
+        new_play=False,
+        prev_board=None,
+        board=None,
+    ):
+        """Resolve scoreboard vs play clock without flicker.
+
+        Prefer the scoreboard whenever it is present and newer/equal (or a
+        period break). Use a play clock only when a NEW play arrives while the
+        scoreboard detail is unchanged from the previous poll (stuck) and the
+        play clock differs. Keep that override until the board advances past
+        it — never re-force a stale snap clock on later new=0 polls.
+        """
+        gid = str(game.get("game_id") or "")
+        if not gid:
+            return
+        if prev_board is None or board is None:
+            prev_board, board = self._note_board_clock(game)
+        else:
+            prev_board = (prev_board or "").strip()
+            board = (board or "").strip()
+            if board:
+                self._board_clock[gid] = board
+
+        override = self._play_clock_override.get(gid)
+        if new_play:
+            self._play_clock_override.pop(gid, None)
+            override = None
+            play_clock = (play_clock or "").strip()
+            if (
+                play_clock
+                and board
+                and prev_board
+                and prev_board == board
+                and play_clock != board
+                and not _board_clock_covers_play(board, play_clock)
+            ):
+                override = play_clock
+                self._play_clock_override[gid] = play_clock
+
+        if override and board and _board_clock_covers_play(board, override):
+            self._play_clock_override.pop(gid, None)
+            override = None
+
+        self._stamp_resolved_clock(game)
+
+    def _paint_play_on_game(self, game, play):
+        fields = _fields_from_play(play)
+        if not fields:
+            return
+        game.update(fields)
+        gid = str(game.get("game_id") or "")
+        self._play_shown[gid] = {k: game.get(k) for k in _PLAY_SNAP_KEYS}
+
+    def _enqueue_plays(self, game, plays):
+        gid = str(game.get("game_id") or "")
+        board_id = str(game.get("last_play_id") or "")
+        newest = str((plays[-1] or {}).get("id") or "")
+        # Rest on the scoreboard when it already describes the newest play.
+        # If the drive list is ahead of a stale board, keep the last play.
+        if not board_id or board_id == newest:
+            snap = {k: game.get(k) for k in _PLAY_SNAP_KEYS}
+            # Snap the raw board clock, not a stuck-board play override.
+            board = self._board_clock.get(gid)
+            if board:
+                snap["status_detail"] = board
+            self._play_snap[gid] = snap
+        else:
+            self._play_snap.pop(gid, None)
+        pending = list(self._play_steps.get(gid) or [])
+        idle = not pending
+        pending.extend(plays)
+        if idle:
+            self._paint_play_on_game(game, pending.pop(0))
+        self._play_steps[gid] = pending
+        if pending or gid in self._play_snap:
+            if not self._play_timer.isActive():
+                self._play_timer.start()
+
+    def _reconcile_drive_plays(self, games):
+        """Seed on first sight. Later polls queue each new drive play in order."""
+        ms = _poll_interval_ms(self.settings, games)
+        live_ids = set()
+        for g in games or []:
+            if g.get("state") != "in":
+                continue
+            gid = str(g.get("game_id") or "")
+            if not gid:
+                continue
+            live_ids.add(gid)
+            plays = [p for p in (g.get("drive_plays") or []) if p.get("id")]
+            # Note raw board clock before any play paint overwrites status_detail.
+            prev_board, board = self._note_board_clock(g)
+            clock_kw = {"prev_board": prev_board, "board": board}
+            if not g.get("play_list_complete"):
+                self._apply_frozen_clock(g, **clock_kw)
+                _dbg(f"poll {ms}ms {gid} play=- new=0")
+                continue
+            last_id = plays[-1]["id"] if plays else "-"
+            play_clock = _newest_play_clock(plays)
+            seen = self._seen_drive_ids.get(gid)
+            if seen is None:
+                self._seen_drive_ids[gid] = {p["id"] for p in plays}
+                self._apply_frozen_clock(g, play_clock, new_play=False, **clock_kw)
+                _dbg(f"poll {ms}ms {gid} play={last_id} new=0")
+                continue
+            new = [p for p in plays if p["id"] not in seen]
+            for p in new:
+                seen.add(p["id"])
+            if len(new) == 0:
+                self._apply_frozen_clock(g, play_clock, new_play=False, **clock_kw)
+                _dbg(f"poll {ms}ms {gid} play={last_id} new=0")
+                continue
+            if len(new) == 1:
+                board_id = str(g.get("last_play_id") or "")
+                if str(new[0].get("id") or "") != board_id:
+                    self._paint_play_on_game(g, new[0])
+                self._apply_frozen_clock(g, play_clock, new_play=True, **clock_kw)
+                _dbg(f"poll {ms}ms {gid} play={new[0]['id']} new=1")
+                continue
+            self._apply_frozen_clock(g, play_clock, new_play=True, **clock_kw)
+            _dbg(f"poll {ms}ms {gid} play={new[-1]['id']} new=1 n={len(new)}")
+            self._enqueue_plays(g, new)
+        for gid in list(self._play_steps):
+            if gid not in live_ids:
+                self._play_steps.pop(gid, None)
+                self._play_snap.pop(gid, None)
+                self._play_shown.pop(gid, None)
+                self._board_clock.pop(gid, None)
+                self._play_clock_override.pop(gid, None)
+        for gid in list(self._board_clock):
+            if gid not in live_ids:
+                self._board_clock.pop(gid, None)
+                self._play_clock_override.pop(gid, None)
+        self._reapply_shown_plays(games)
+        if not self._play_steps and not self._play_snap and self._play_timer.isActive():
+            self._play_timer.stop()
+
+    def _tick_play_steps(self):
+        if not self._play_steps and not self._play_snap:
+            self._play_timer.stop()
+            return
+        changed = False
+        for gid in list(self._play_steps.keys()):
+            steps = self._play_steps.get(gid) or []
+            game = self._find_loaded_game(gid)
+            if steps:
+                play = steps.pop(0)
+                self._play_steps[gid] = steps
+                if game is not None:
+                    self._paint_play_on_game(game, play)
+                    changed = True
+                continue
+            snap = self._play_snap.pop(gid, None)
+            self._play_steps.pop(gid, None)
+            self._play_shown.pop(gid, None)
+            if snap and game is not None:
+                game.update(snap)
+                board = (self._board_clock.get(gid) or "").strip()
+                snap_clock = (snap.get("status_detail") or "").strip()
+                if board and _board_clock_covers_play(board, snap_clock):
+                    game["status_detail"] = board
+                    self._play_clock_override.pop(gid, None)
+                elif self._play_clock_override.get(gid):
+                    game["status_detail"] = self._play_clock_override[gid]
+                changed = True
+        if not any(self._play_steps.values()) and not self._play_snap:
+            self._play_timer.stop()
+        if changed:
+            self._publish_strip()
 
     def _on_games(self, games):
         new_games = games or []

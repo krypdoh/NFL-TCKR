@@ -1,6 +1,19 @@
 NFL-TCKR CHANGELOG
 ==================
 
+0.1.75 — 2026-12-07
+-------------------
+- Possession football sits just under that team's timeout dashes, centered
+  on the score column (live cards only). Logo-to-score gap is 6px on both
+  sides. Pregame and final do not draw the football; final uses the same
+  6px gap.
+- Live updates apply the scoreboard situation before final-game work. With
+  live-only and a live game, finals are not re-parsed every cycle.
+- New drive plays are shown in order (about 800ms apart) instead of jumping
+  to whatever the scoreboard shows at the next poll. If ESPN repeats the
+  scoreboard clock string while the play changes, the card uses the clock
+  on that play.
+
 0.1.74 — 2026-12-06
 -------------------
 - Live cards sit tighter: less empty space between each score and the center
